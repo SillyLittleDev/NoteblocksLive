@@ -1,7 +1,6 @@
 plugins {
     id("java-library")
     id("xyz.jpenilla.run-paper") version "3.0.2"
-    id("com.gradleup.shadow") version "9.3.1"
     id("maven-publish")
 }
 
@@ -14,8 +13,7 @@ repositories {
 
 dependencies {
     compileOnly("io.papermc.paper:paper-api:26.3.build.+")
-    implementation("com.github.retrooper:packetevents-spigot:2.14.0")
-    implementation("com.google.code.gson:gson:2.11.0")
+    compileOnly("com.github.retrooper:packetevents-spigot:2.14.0")
 }
 
 java {
@@ -23,35 +21,9 @@ java {
 }
 
 tasks {
-    shadowJar {
-        relocate(
-            "com.github.retrooper.packetevents",
-            "com.dev.nbl.libs.packetevents.api"
-        )
-
-        relocate(
-            "io.github.retrooper.packetevents",
-            "com.dev.nbl.libs.packetevents.impl"
-        )
-
-        relocate(
-            "com.google.gson",
-            "com.dev.nbl.libs.packetevents.gson"
-        )
-
-        archiveClassifier.set("")
-    }
-
-    jar {
-        enabled = false
-    }
-
-    build {
-        dependsOn(shadowJar)
-    }
-
     processResources {
         val props = mapOf("version" to version)
+
         filesMatching("paper-plugin.yml") {
             expand(props)
         }
@@ -70,7 +42,7 @@ publishing {
             artifactId = "NoteblocksLive"
             version = System.getenv("VERSION") ?: project.version.toString()
 
-            from(components["shadow"])
+            from(components["java"])
         }
     }
 }

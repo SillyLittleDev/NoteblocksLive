@@ -36,7 +36,6 @@ public final class NoteblocksLive extends JavaPlugin {
     private final HashMap<Player, IndividualSongPlayer> songPlayers = new HashMap<>();
     private final HashMap<String, AbstractSongPlayer> otherPlayers = new HashMap<>(); // For location and follow players
 
-    private boolean packetEventsLoaded;
     public boolean enableCustomSounds = true;
     public boolean enableDefaultResourcePack = true;
     public boolean requireResourcePack = true;
@@ -45,28 +44,9 @@ public final class NoteblocksLive extends JavaPlugin {
     private ResourcePackListener resourcePackListener;
 
     @Override
-    public void onLoad() {
-        try {
-            PacketEvents.setAPI(SpigotPacketEventsBuilder.build(this));
-            PacketEvents.getAPI().load();
-
-            packetEventsLoaded = true;
-        } catch (Throwable throwable) {
-            getLogger().log(Level.SEVERE, "PacketEvents failed during onLoad", throwable);
-        }
-    }
-
-    @Override
     public void onEnable() {
-        if (!packetEventsLoaded) {
-            getLogger().severe("PacketEvents failed to load, disabling MCMidi.");
-            getServer().getPluginManager().disablePlugin(this);
-            return;
-        }
-
         saveDefaultConfig();
 
-        PacketEvents.getAPI().init();
         musicManager = this;
         songManager = new SongManager();
 
@@ -90,11 +70,6 @@ public final class NoteblocksLive extends JavaPlugin {
         saveResource("pack-26.2.zip", false);
 
         reload();
-    }
-
-    @Override
-    public void onDisable() {
-        PacketEvents.getAPI().terminate();
     }
 
     public void reload() {
