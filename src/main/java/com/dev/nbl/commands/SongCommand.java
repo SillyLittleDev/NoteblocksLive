@@ -92,8 +92,11 @@ public class SongCommand {
                                                     return Command.SINGLE_SUCCESS;
                                                 }
 
+                                                musicManager.stopIndividualSongs();
+
                                                 AudienceSongPlayer sp = new AudienceSongPlayer("All-Listening", Bukkit.getOnlinePlayers().toArray(new Player[0]));
 
+                                                sp.setRequester(context.getSource().getSender());
                                                 sp.startSong(song);
 
                                                 name = "All";
@@ -120,7 +123,7 @@ public class SongCommand {
                                                     return Command.SINGLE_SUCCESS;
                                                 }
 
-                                                musicManager.playSong(target, notes, song);
+                                                musicManager.playSong(target, notes, song, context.getSource().getSender());
 
                                                 name = target.getName();
                                             }
@@ -169,6 +172,7 @@ public class SongCommand {
                                                     }
 
                                                     FollowSongPlayer fsPLayer = new FollowSongPlayer(player, name);
+                                                    fsPLayer.setRequester(context.getSource().getSender());
                                                     fsPLayer.startSong(notes, song);
 
                                                     player.sendMessage(
@@ -213,6 +217,7 @@ public class SongCommand {
                                                     }
 
                                                     LocationSongPlayer lsPlayer = new LocationSongPlayer(player.getLocation(), 16, name);
+                                                    lsPlayer.setRequester(context.getSource().getSender());
                                                     lsPlayer.startSong(notes, song);
 
                                                     player.sendMessage(
@@ -267,6 +272,22 @@ public class SongCommand {
                         )
                 )
                 .then(Commands.literal("controls")
+                        .then(Commands.literal("start-now")
+                                .then(Commands.argument("id", StringArgumentType.word())
+                                        .executes(context -> {
+                                            boolean started = AbstractSongPlayer.startNow(
+                                                    StringArgumentType.getString(context, "id"),
+                                                    context.getSource().getSender()
+                                            );
+
+                                            context.getSource().getSender().sendMessage(started
+                                                    ? Component.text("Starting now. Players still loading hear live notes until their audio arrives.", NamedTextColor.GREEN)
+                                                    : Component.text("That song is no longer waiting.", NamedTextColor.GRAY));
+
+                                            return Command.SINGLE_SUCCESS;
+                                        })
+                                )
+                        )
                         .requires(stack -> stack.getSender().hasPermission("songs.control.all") || stack.getSender().hasPermission("songs.control.individual"))
                         .then(Commands.literal("pause")
                                 .then(Commands.argument("song-player", StringArgumentType.string())

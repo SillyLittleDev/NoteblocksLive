@@ -30,7 +30,7 @@ public final class SongRenderer {
     private static final float LIMIT_KNEE = 0.8f;
     private static final double MAX_TAIL_SECONDS = 6.0;
 
-    public record Settings(int sampleRate, long segmentLengthNs, double quality) {}
+    public record Settings(int sampleRate, long segmentLengthNs, double quality, double gain) {}
 
     public record Plan(int groupCount, long[] groupTimesNs, int[] groupFirstNote, int[] segmentStartGroups) {}
 
@@ -109,8 +109,9 @@ public final class SongRenderer {
     public String hash(List<PreciseNotes.PacketPreciseNote> notes) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-1");
-            ByteBuffer header = ByteBuffer.allocate(32);
+            ByteBuffer header = ByteBuffer.allocate(40);
             header.putInt(RENDER_VERSION).putInt(settings.sampleRate()).putLong(settings.segmentLengthNs()).putDouble(settings.quality());
+            if (settings.gain() != 1.0) header.putDouble(settings.gain());
             digest.update(header.array(), 0, header.position());
 
             ByteBuffer buffer = ByteBuffer.allocate(20);
@@ -232,7 +233,7 @@ public final class SongRenderer {
                     if (sample == null) return null;
 
                     // Same clamps the client applies in SoundEngine.calculateVolume / calculatePitch.
-                    float gain = clamp((float) note.volume() * sample.volume(), 0f, 1f);
+                    float gain = clamp((float) note.volume() * sample.volume(), 0f, 1f) * (float) settings.gain();
                     float pitch = clamp(note.pitch() * sample.pitch(), 0.5f, 2.0f);
 
                     if (gain <= 0f) continue;

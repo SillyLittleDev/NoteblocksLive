@@ -94,6 +94,28 @@ public final class RenderManager implements Listener {
     private volatile LegacyPack legacyPack;
     private volatile PackBuilder.BuiltPack basePack;
     private long maxWaitNs;
+    private boolean gamePortHttp;
+    private WaitMode waitMode = WaitMode.ASK;
+
+    /*
+     * Whether a song waits for listeners other than the one who started it.
+     */
+    public enum WaitMode {
+        // Wait for everyone (up to max-wait-seconds).
+        ALWAYS,
+        // Only wait for the player who started the song; others switch to the audio when it arrives.
+        NEVER,
+        // Wait, but tell the player who started it who is still loading and let them start right away.
+        ASK;
+
+        public static WaitMode parse(String value) {
+            try {
+                return valueOf(value.trim().toUpperCase(Locale.ROOT));
+            } catch (Exception e) {
+                return ASK;
+            }
+        }
+    }
 
     private record LegacyPack(PackBuilder.BuiltPack pack, Set<String> songHashes, String url) {}
 
@@ -151,28 +173,38 @@ public final class RenderManager implements Listener {
 
         try {
             Files.createDirectories(packDir);
-            packServer = new PackServer(
-                    config.getString("segment-rendering.pack-server.bind", "0.0.0.0"),
-                    config.getInt("segment-rendering.pack-server.port", 25580),
-                    packDir
-            );
         } catch (IOException e) {
-            logger.log(Level.SEVERE, "Segment rendering disabled: could not start pack HTTP server.", e);
+            logger.log(Level.SEVERE, "Segment rendering disabled: could not create the pack directory.", e);
             shutdownPools();
             return;
+        }
+
+        int port = config.getInt("segment-rendering.pack-server.port", 25580);
+
+        if (port > 0) {
+            try {
+                packServer = new PackServer(config.getString("segment-rendering.pack-server.bind", "0.0.0.0"), port, packDir);
+            } catch (IOException e) {
+                logger.log(Level.WARNING, "Could not start the separate pack HTTP server on port " + port + ".", e);
+            }
         }
 
         publicUrl = config.getString("segment-rendering.pack-server.public-url", "").trim();
         if (publicUrl.endsWith("/")) publicUrl = publicUrl.substring(0, publicUrl.length() - 1);
 
         maxWaitNs = (long) (config.getDouble("segment-rendering.max-wait-seconds", 30) * 1_000_000_000L);
+        waitMode = WaitMode.parse(config.getString("segment-rendering.wait-for-others", "ask"));
+
+        if (config.getBoolean("segment-rendering.pack-server.serve-on-game-port", true))
+            gamePortHttp = GamePortHttp.install(packDir, logger);
         legacyEnabled = config.getBoolean("segment-rendering.legacy-pack.enabled", true);
         legacyMaxBytes = (long) (config.getDouble("segment-rendering.legacy-pack.max-size-mb", 200) * 1024 * 1024);
 
         SongRenderer.Settings settings = new SongRenderer.Settings(
                 config.getInt("segment-rendering.sample-rate", 48000),
                 (long) (config.getDouble("segment-rendering.segment-seconds", 8.0) * 1_000_000_000L),
-                config.getDouble("segment-rendering.quality", 3.0)
+                config.getDouble("segment-rendering.quality", 3.0),
+                config.getDouble("segment-rendering.gain", 1.0)
         );
 
         File basePack = new File(plugin.getDataFolder(), "pack-26.2.zip");
@@ -196,8 +228,15 @@ public final class RenderManager implements Listener {
 
         enabled = true;
 
-        logger.info("Segment rendering enabled (ffmpeg: " + ffmpeg.executable() + ", " + threads
-                + " render threads, pack server port " + packServer.port() + ").");
+        logger.info("Segment rendering enabled (ffmpeg: " + ffmpeg.executable() + ", " + threads + " render threads, packs served "
+                + (gamePortHttp ? "on the game port" : "") + (gamePortHttp && packServer != null ? " and " : "")
+                + (packServer != null ? "on port " + packServer.port() : "") + ", wait-for-others: "
+                + waitMode.name().toLowerCase(Locale.ROOT) + ").");
+
+        if (!gamePortHttp && packServer == null) {
+            logger.severe("Segment rendering disabled: no way to serve packs.");
+            stop();
+        }
     }
 
     public long maxWaitNs() {
@@ -244,8 +283,13 @@ public final class RenderManager implements Listener {
                 .build();
     }
 
+    public WaitMode waitMode() {
+        return waitMode;
+    }
+
     public void stop() {
         enabled = false;
+        if (gamePortHttp) GamePortHttp.uninstall();
         if (packServer != null) packServer.stop();
         shutdownPools();
     }
@@ -522,22 +566,30 @@ public final class RenderManager implements Listener {
     private URI packUri(Player player, String fileName) {
         if (!publicUrl.isEmpty()) return URI.create(publicUrl + "/packs/" + fileName);
 
-        String host = null;
-
+        Channel channel = null;
         try {
             User user = PacketEvents.getAPI().getPlayerManager().getUser(player);
-            if (user != null && user.getChannel() instanceof Channel channel
-                    && channel.localAddress() instanceof InetSocketAddress local) {
-                InetAddress address = local.getAddress();
-                if (address != null && !address.isAnyLocalAddress()) host = address.getHostAddress();
-            }
+            if (user != null && user.getChannel() instanceof Channel c) channel = c;
         } catch (Exception ignored) {
+        }
+
+        // Same host and port the player used to join; the game port answers HTTP pack requests too.
+        if (gamePortHttp && channel != null) {
+            String connectHost = channel.attr(GamePortHttp.CONNECT_HOST).get();
+            if (connectHost != null) return URI.create("http://" + connectHost + "/packs/" + fileName);
+        }
+
+        String host = null;
+        if (channel != null && channel.localAddress() instanceof InetSocketAddress local) {
+            InetAddress address = local.getAddress();
+            if (address != null && !address.isAnyLocalAddress()) host = address.getHostAddress();
         }
 
         if (host == null) host = Bukkit.getIp().isBlank() ? "127.0.0.1" : Bukkit.getIp();
         if (host.contains(":")) host = "[" + host.replaceAll("%.*$", "") + "]";
 
-        return URI.create("http://" + host + ":" + packServer.port() + "/packs/" + fileName);
+        int port = packServer != null ? packServer.port() : Bukkit.getPort();
+        return URI.create("http://" + host + ":" + port + "/packs/" + fileName);
     }
 
     /*

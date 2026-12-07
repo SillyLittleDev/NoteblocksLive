@@ -37,12 +37,23 @@ segment-rendering:
   # Vorbis quality (-1 to 10).
   quality: 3
   sample-rate: 48000
+  # Loudness of rendered audio relative to live notes (1.0 = same). Changing it re-renders songs.
+  gain: 1.0
   # When a song starts, playback waits (showing "Loading Music") until it is rendered and every listener has loaded
   # its audio, so the whole song plays from the pack. After this many seconds it starts anyway; listeners without the
   # audio hear live notes.
   max-wait-seconds: 30
+  # Whether a song also waits for listeners other than the player who started it:
+  #   ask    - wait, and after a few seconds show the starter who is still loading with a [Start now] button
+  #   always - wait for everyone (up to max-wait-seconds)
+  #   never  - only wait for the starter; others hear live notes until their audio arrives
+  wait-for-others: ask
   pack-server:
     bind: 0.0.0.0
+    # Serve packs on the Minecraft port itself, at the address each player joined with. Works through router port
+    # forwarding without opening another port.
+    serve-on-game-port: true
+    # Separate HTTP port for packs (only used if serving on the game port is off or unavailable). 0 disables it.
     port: 25580
     # URL clients download packs from, e.g. http://example.com:25580. Empty uses the address the player connected to.
     public-url: ""

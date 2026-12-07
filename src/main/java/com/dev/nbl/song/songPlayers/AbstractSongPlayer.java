@@ -69,6 +69,15 @@ public abstract class AbstractSongPlayer {
     private long prepareDeadlineNs;
     private int preparePolls;
     private final Set<UUID> loadingShownTo = ConcurrentHashMap.newKeySet();
+    private static final long ASK_AFTER_NS = TimeUnit.SECONDS.toNanos(3);
+    private static final Map<String, AbstractSongPlayer> PREPARING = new ConcurrentHashMap<>();
+
+    // Who started the current song (gets the "still loading" hint). Null for console / automatic starts.
+    private UUID requester;
+    private long prepareStartNs;
+    private boolean skipWaitingForOthers;
+    private boolean askSent;
+    private String prepareToken;
     private final Map<Object, ListenerState> listenerStates = new ConcurrentHashMap<>();
     private final ArrayList<Target> targetBuffer = new ArrayList<>();
 
@@ -106,6 +115,54 @@ public abstract class AbstractSongPlayer {
      * Adds everyone who should currently hear the song.
      */
     protected abstract void collectTargets(List<Target> out);
+
+    /*
+     * The player who starts the next song; they are always waited for and get the "still loading" hint.
+     */
+    public synchronized void setRequester(org.bukkit.command.CommandSender sender) {
+        requester = sender instanceof Player player ? player.getUniqueId() : null;
+    }
+
+    /*
+     * Used by the [Start now] button: stop waiting for other listeners.
+     */
+    public static boolean startNow(String token, org.bukkit.command.CommandSender sender) {
+        AbstractSongPlayer player = PREPARING.get(token);
+        if (player == null) return false;
+
+        synchronized (player) {
+            if (!player.preparing) return false;
+            player.skipWaitingForOthers = true;
+        }
+
+        return true;
+    }
+
+    /*
+     * Stops whatever this song player is playing for one listener (e.g. they started their own song).
+     */
+    public synchronized void silenceFor(UUID player) {
+        Set<String> keys = new HashSet<>();
+
+        listenerStates.entrySet().removeIf(entry -> {
+            boolean match = entry.getKey().equals(player)
+                    || (entry.getKey() instanceof List<?> list && !list.isEmpty() && player.equals(list.getFirst()));
+            if (match) {
+                if (entry.getValue().currentKey != null) keys.add(entry.getValue().currentKey);
+                if (entry.getValue().previousKey != null) keys.add(entry.getValue().previousKey);
+            }
+            return match;
+        });
+
+        Player online = Bukkit.getPlayer(player);
+        if (online == null) return;
+
+        loadingShownTo.remove(player);
+        online.getScheduler().run(NoteblocksLive.getInstance(), _ -> {
+            for (String key : keys) online.stopSound(key, org.bukkit.SoundCategory.RECORDS);
+            online.clearTitle();
+        }, null);
+    }
 
     public void startSong(String name) {
         startSong(NoteblocksLive.getSongManager().getMusicSheet(name), name);
@@ -156,6 +213,7 @@ public abstract class AbstractSongPlayer {
         listenerStates.clear();
         renderedSong = null;
         preparing = false;
+        if (prepareToken != null) PREPARING.remove(prepareToken);
         clearLoading();
 
         clearPlaybackState();
@@ -341,7 +399,14 @@ public abstract class AbstractSongPlayer {
         preparing = true;
         renderSettled = false;
         preparePolls = 0;
-        prepareDeadlineNs = System.nanoTime() + renderManager.maxWaitNs();
+        prepareStartNs = System.nanoTime();
+        prepareDeadlineNs = prepareStartNs + renderManager.maxWaitNs();
+        skipWaitingForOthers = false;
+        askSent = false;
+
+        if (prepareToken != null) PREPARING.remove(prepareToken);
+        prepareToken = Long.toString(System.nanoTime() & 0xFFFFFFFFL, 36) + Integer.toString(System.identityHashCode(this), 36);
+        PREPARING.put(prepareToken, this);
 
         renderManager.prepare(notes).whenComplete((rendered, error) -> {
             synchronized (this) {
@@ -389,32 +454,55 @@ public abstract class AbstractSongPlayer {
         collectTargets(targetBuffer);
 
         boolean waiting = !renderSettled;
+        List<String> pendingOthers = new ArrayList<>();
+        RenderManager renderManager = RenderManager.get();
+        RenderManager.WaitMode mode = renderManager.waitMode();
+        UUID starter = requester;
 
         if (renderSettled && renderedSong != null) {
-            RenderManager renderManager = RenderManager.get();
-
             for (Target target : targetBuffer) {
-                switch (renderManager.delivery(target.player(), renderedSong)) {
-                    case NOT_REQUESTED -> {
-                        renderManager.requestDelivery(target.player(), renderedSong);
-                        waiting = true;
-                    }
-                    case PENDING -> waiting = true;
-                    default -> {}
+                RenderManager.Delivery delivery = renderManager.delivery(target.player(), renderedSong);
+
+                if (delivery == RenderManager.Delivery.NOT_REQUESTED) {
+                    renderManager.requestDelivery(target.player(), renderedSong);
+                    delivery = RenderManager.Delivery.PENDING;
+                }
+
+                if (delivery != RenderManager.Delivery.PENDING) continue;
+
+                if (target.player().equals(starter)) {
+                    waiting = true;
+                } else {
+                    Player other = Bukkit.getPlayer(target.player());
+                    String name = other != null ? other.getName() : target.player().toString();
+                    if (!pendingOthers.contains(name)) pendingOthers.add(name);
                 }
             }
         }
+
+        // Without a player who started it there is nobody to ask, so wait like ALWAYS.
+        boolean waitForOthers = !skipWaitingForOthers && (mode == RenderManager.WaitMode.ALWAYS
+                || (mode == RenderManager.WaitMode.ASK));
+
+        if (!pendingOthers.isEmpty() && waitForOthers) waiting = true;
 
         // Location based players fill their audience a tick after starting, so always poll at least twice.
         if (preparePolls < 2) waiting = true;
 
         if (waiting && !timedOut) {
-            showLoading(targetBuffer);
+            if (mode == RenderManager.WaitMode.ASK && !askSent && !pendingOthers.isEmpty() && starter != null
+                    && System.nanoTime() - prepareStartNs > ASK_AFTER_NS) {
+                askSent = true;
+                askStarter(starter, pendingOthers);
+            }
+
+            showLoading(targetBuffer, pendingOthers.size());
             return true;
         }
 
         preparing = false;
         prepareTask = null;
+        if (prepareToken != null) PREPARING.remove(prepareToken);
         clearLoading();
 
         songStartNs = System.nanoTime();
@@ -422,10 +510,14 @@ public abstract class AbstractSongPlayer {
         return false;
     }
 
-    private void showLoading(List<Target> targets) {
+    private void showLoading(List<Target> targets, int waitingOn) {
+        Component subtitle = waitingOn == 0
+                ? Component.empty()
+                : Component.text("Waiting for " + waitingOn + (waitingOn == 1 ? " player" : " players") + " to load", NamedTextColor.GRAY);
+
         Title title = Title.title(
                 Component.text(RenderManager.LOADING_TEXT, NamedTextColor.LIGHT_PURPLE),
-                Component.empty(),
+                subtitle,
                 Title.Times.times(java.time.Duration.ZERO, java.time.Duration.ofMillis(1500), java.time.Duration.ofMillis(300))
         );
 
@@ -438,6 +530,28 @@ public abstract class AbstractSongPlayer {
             loadingShownTo.add(target.player());
             player.getScheduler().run(plugin, _ -> player.showTitle(title), null);
         }
+    }
+
+    private void askStarter(UUID starter, List<String> pending) {
+        Player player = Bukkit.getPlayer(starter);
+        if (player == null) return;
+
+        long secondsLeft = Math.max(0, (prepareDeadlineNs - System.nanoTime()) / 1_000_000_000L);
+
+        Component message = Component.text("\u266B ", NamedTextColor.LIGHT_PURPLE)
+                .append(Component.text("Still loading the music: ", NamedTextColor.GRAY))
+                .append(Component.text(String.join(", ", pending), NamedTextColor.WHITE))
+                .append(Component.text(". Starting anyway in " + secondsLeft + "s. ", NamedTextColor.GRAY))
+                .append(Component.text("[Start now]", NamedTextColor.GREEN, net.kyori.adventure.text.format.TextDecoration.BOLD)
+                        .clickEvent(net.kyori.adventure.text.event.ClickEvent.runCommand("/songs controls start-now " + prepareToken))
+                        .hoverEvent(net.kyori.adventure.text.event.HoverEvent.showText(
+                                Component.text("Start now. Players still loading hear live notes until their audio arrives."))))
+                .append(Component.text(" "))
+                .append(Component.text("[Keep waiting]", NamedTextColor.YELLOW)
+                        .hoverEvent(net.kyori.adventure.text.event.HoverEvent.showText(
+                                Component.text("Change the default with segment-rendering.wait-for-others (ask / always / never)."))));
+
+        player.getScheduler().run(NoteblocksLive.getInstance(), _ -> player.sendMessage(message), null);
     }
 
     private void clearLoading() {
