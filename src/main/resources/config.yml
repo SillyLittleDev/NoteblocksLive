@@ -34,8 +34,8 @@ segment-rendering:
   threads: 0
   # Length of each audio segment in seconds. Network delay can only shift segment starts, never notes inside one.
   segment-seconds: 8
-  # Vorbis quality (-1 to 10).
-  quality: 3
+  # Vorbis quality (-1 to 10). The client only plays Ogg Vorbis, so lossless is not possible; 10 is near-transparent.
+  quality: 10
   sample-rate: 48000
   # Loudness of rendered audio relative to live notes (1.0 = same). Changing it re-renders songs.
   gain: 1.0
@@ -65,8 +65,11 @@ segment-rendering:
     port: 25580
     # URL clients download packs from, e.g. http://example.com:25580. Empty uses the address the player connected to.
     public-url: ""
+  # Render every song in the background at startup / reload so songs start without waiting for a render.
+  prerender-library: true
   legacy-pack:
-    # Build the combined pack for clients older than 1.20.3. It replaces the default pack for those clients.
-    enabled: true
+    # Build a combined pack for clients older than 1.20.3 (they can only hold one server pack). When off, those
+    # clients use the original live note playback.
+    enabled: false
     # Songs that do not fit stay on live playback for older clients.
     max-size-mb: 400

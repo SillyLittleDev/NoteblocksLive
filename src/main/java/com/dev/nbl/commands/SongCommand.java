@@ -726,13 +726,19 @@ public class SongCommand {
                                     }
 
                                     IndividualSongPlayer songPlayer = musicManager.getSongPlayer(player);
-                                    if (songPlayer == null) {
-                                        player.sendMessage(Component.text("Song Player Not Found!", NamedTextColor.RED));
-                                        return Command.SINGLE_SUCCESS;
+                                    if (songPlayer != null) songPlayer.stopSong();
+
+                                    // Also stop "play for all" if that is what this player is hearing: for everyone if they
+                                    // may control all players, otherwise just for them.
+                                    if (musicManager.getOtherPlayer("All-Listening") instanceof AudienceSongPlayer all) {
+                                        if (player.hasPermission("songs.control.all")) {
+                                            musicManager.stopSongPlayer("All-Listening");
+                                        } else {
+                                            musicManager.leaveAllListening(player);
+                                        }
                                     }
 
-                                    songPlayer.stopSong();
-                                    player.sendMessage(Component.text("Song skipped.", NamedTextColor.GREEN));
+                                    player.sendMessage(Component.text("Song stopped.", NamedTextColor.GREEN));
                                     return Command.SINGLE_SUCCESS;
                                 })
                         )

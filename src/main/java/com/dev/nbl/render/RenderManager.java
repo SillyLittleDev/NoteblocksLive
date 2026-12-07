@@ -82,6 +82,7 @@ public final class RenderManager implements Listener {
     private Path packDir;
     private String publicUrl;
     private boolean legacyEnabled;
+    private boolean prerenderLibrary;
     private long legacyMaxBytes;
 
     private volatile CompletableFuture<SongRenderer> renderer;
@@ -203,13 +204,14 @@ public final class RenderManager implements Listener {
 
         if (config.getBoolean("segment-rendering.pack-server.serve-on-game-port", true))
             gamePortHttp = GamePortHttp.install(packDir, logger);
-        legacyEnabled = config.getBoolean("segment-rendering.legacy-pack.enabled", true);
+        legacyEnabled = config.getBoolean("segment-rendering.legacy-pack.enabled", false);
+        prerenderLibrary = config.getBoolean("segment-rendering.prerender-library", true);
         legacyMaxBytes = (long) (config.getDouble("segment-rendering.legacy-pack.max-size-mb", 200) * 1024 * 1024);
 
         SongRenderer.Settings settings = new SongRenderer.Settings(
                 config.getInt("segment-rendering.sample-rate", 48000),
                 (long) (config.getDouble("segment-rendering.segment-seconds", 8.0) * 1_000_000_000L),
-                config.getDouble("segment-rendering.quality", 3.0),
+                config.getDouble("segment-rendering.quality", 10.0),
                 config.getDouble("segment-rendering.gain", 1.0),
                 config.getInt("segment-rendering.max-voices", 247),
                 Math.max(1, Math.min(8, config.getInt("segment-rendering.stems", 2)))
@@ -337,7 +339,7 @@ public final class RenderManager implements Listener {
      * Called after songs are (re)loaded. Rebuilds the legacy pack in the background.
      */
     public void onSongsReloaded() {
-        if (!enabled || !legacyEnabled) return;
+        if (!enabled || (!legacyEnabled && !prerenderLibrary)) return;
 
         long generation = legacyGeneration.incrementAndGet();
         Map<String, ArrayList<PreciseNotes.PacketPreciseNote>> songs = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
@@ -360,7 +362,7 @@ public final class RenderManager implements Listener {
         int index = 0;
         int skipped = 0;
 
-        logger.info("Building legacy song pack from " + songs.size() + " songs...");
+        logger.info((legacyEnabled ? "Building legacy song pack from " : "Pre-rendering ") + songs.size() + " songs...");
 
         for (Map.Entry<String, ArrayList<PreciseNotes.PacketPreciseNote>> entry : songs.entrySet()) {
             if (generation != legacyGeneration.get()) return;
@@ -390,7 +392,7 @@ public final class RenderManager implements Listener {
 
             if (hashes.contains(song.hash())) continue;
 
-            if (song.totalBytes() > budget) {
+            if (legacyEnabled && song.totalBytes() > budget) {
                 skipped++;
                 logger.warning("[" + index + "/" + songs.size() + "] '" + entry.getKey() + "' does not fit the legacy pack size budget; legacy clients use live playback for it.");
                 continue;
@@ -400,10 +402,17 @@ public final class RenderManager implements Listener {
             included.add(song);
             hashes.add(song.hash());
 
-            if (index % 10 == 0) logger.info("Legacy pack: rendered " + index + "/" + songs.size() + " songs.");
+            if (index % 10 == 0) logger.info("Rendered " + index + "/" + songs.size() + " songs.");
         }
 
         if (generation != legacyGeneration.get()) return;
+
+        if (!legacyEnabled) {
+            logger.info(String.format("Pre-rendered %d songs in %.1fs (older clients use live playback).",
+                    libraryHashes.size(), (System.nanoTime() - started) / 1e9));
+            pruneCache(libraryHashes);
+            return;
+        }
 
         try {
             File basePack = new File(plugin.getDataFolder(), "pack-26.2.zip");
@@ -467,7 +476,7 @@ public final class RenderManager implements Listener {
 
                 if (name.startsWith("song-") && !active.contains(name.substring(5, name.length() - 4)))
                     Files.deleteIfExists(pack);
-                else if (name.startsWith("legacy-") && current != null && !pack.equals(current.pack().file()))
+                else if (name.startsWith("legacy-") && (current == null || !pack.equals(current.pack().file())))
                     Files.deleteIfExists(pack);
                 else if (name.startsWith("base-") && basePack != null && !pack.equals(basePack.file()))
                     Files.deleteIfExists(pack);
