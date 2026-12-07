@@ -1083,6 +1083,15 @@ public class SongCommand {
                 )
                 .then(Commands.literal("system")
                         .requires(stack -> stack.getSender().hasPermission("songs.system"))
+                        .then(Commands.literal("toggle-rendered-playback")
+                                .executes(context -> {
+                                    boolean live = com.dev.nbl.render.RenderManager.get().toggleForceLive();
+                                    context.getSource().getSender().sendMessage(live
+                                            ? Component.text("Songs started from now on play as live notes only (for comparison).", NamedTextColor.YELLOW)
+                                            : Component.text("Songs started from now on use pre-rendered audio again.", NamedTextColor.GREEN));
+                                    return Command.SINGLE_SUCCESS;
+                                })
+                        )
                         .then(Commands.literal("toggle-normalized-audio")
                                 .executes(context -> {
                                     SoundKeyResolver.useNormalized = !SoundKeyResolver.useNormalized;

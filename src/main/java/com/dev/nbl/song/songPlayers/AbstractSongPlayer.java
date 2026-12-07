@@ -335,8 +335,8 @@ public abstract class AbstractSongPlayer {
         targetBuffer.clear();
         collectTargets(targetBuffer);
 
-        RenderedSong rendered = renderedSong;
         RenderManager renderManager = RenderManager.get();
+        RenderedSong rendered = renderManager != null && renderManager.isForceLive() ? null : renderedSong;
         int segment = rendered == null ? -1 : rendered.segmentOfGroup(group.index());
         boolean segmentStart = rendered != null && rendered.isSegmentStart(group.index());
 
@@ -344,8 +344,10 @@ public abstract class AbstractSongPlayer {
             User user = target.user();
             if (user == null) continue;
 
-            // Do not pile packets onto a connection that is already backed up; they would only arrive as a burst.
-            boolean backedUp = user.getChannel() instanceof Channel channel && !channel.isWritable();
+            // Do not pile packets onto a connection that is already backed up, or onto a client that is applying a
+            // pack (it stalls, then plays everything queued at once); both would only produce a burst of notes.
+            boolean backedUp = (user.getChannel() instanceof Channel channel && !channel.isWritable())
+                    || (renderManager != null && renderManager.isClientBusy(target.player()));
             boolean wrote = false;
 
             ListenerState state = null;
@@ -395,7 +397,7 @@ public abstract class AbstractSongPlayer {
      */
     private boolean beginPreparing(ArrayList<PreciseNotes.PacketPreciseNote> notes, long session) {
         RenderManager renderManager = RenderManager.get();
-        if (renderManager == null || !renderManager.isEnabled() || speed != 1f) return false;
+        if (renderManager == null || !renderManager.isEnabled() || renderManager.isForceLive() || speed != 1f) return false;
 
         int groupCount = noteGroups.size();
 

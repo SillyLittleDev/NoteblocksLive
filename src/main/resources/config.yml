@@ -49,6 +49,8 @@ segment-rendering:
   # its audio, so the whole song plays from the pack. After this many seconds it starts anyway; listeners without the
   # audio hear live notes.
   max-wait-seconds: 30
+  # After a client finishes loading a pack it stalls briefly (and decodes the song); playback to it waits this long.
+  settle-seconds: 2
   # Whether a song also waits for listeners other than the player who started it:
   #   ask    - wait, and after a few seconds show the starter who is still loading with a [Start now] button
   #   always - wait for everyone (up to max-wait-seconds)
@@ -67,4 +69,4 @@ segment-rendering:
     # Build the combined pack for clients older than 1.20.3. It replaces the default pack for those clients.
     enabled: true
     # Songs that do not fit stay on live playback for older clients.
-    max-size-mb: 200
+    max-size-mb: 400

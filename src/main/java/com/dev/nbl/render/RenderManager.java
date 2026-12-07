@@ -94,6 +94,8 @@ public final class RenderManager implements Listener {
     private volatile LegacyPack legacyPack;
     private volatile PackBuilder.BuiltPack basePack;
     private long maxWaitNs;
+    private long settleNs;
+    private volatile boolean forceLive;
     private boolean gamePortHttp;
     private WaitMode waitMode = WaitMode.ASK;
 
@@ -126,6 +128,9 @@ public final class RenderManager implements Listener {
         final Set<UUID> failed = ConcurrentHashMap.newKeySet();
         volatile String sentLegacySha;
         volatile String loadedLegacySha;
+        // Packs downloaded and being applied (client is reloading resources).
+        final Set<UUID> applying = ConcurrentHashMap.newKeySet();
+        volatile long lastLoadedNs;
 
         ClientState(boolean legacy) {
             this.legacy = legacy;
@@ -194,6 +199,7 @@ public final class RenderManager implements Listener {
 
         maxWaitNs = (long) (config.getDouble("segment-rendering.max-wait-seconds", 30) * 1_000_000_000L);
         waitMode = WaitMode.parse(config.getString("segment-rendering.wait-for-others", "ask"));
+        settleNs = (long) (config.getDouble("segment-rendering.settle-seconds", 2.0) * 1_000_000_000L);
 
         if (config.getBoolean("segment-rendering.pack-server.serve-on-game-port", true))
             gamePortHttp = GamePortHttp.install(packDir, logger);
@@ -287,6 +293,31 @@ public final class RenderManager implements Listener {
 
     public WaitMode waitMode() {
         return waitMode;
+    }
+
+    /*
+     * Live-only playback for A/B comparison; rendering keeps running in the background.
+     */
+    public boolean isForceLive() {
+        return forceLive;
+    }
+
+    public boolean toggleForceLive() {
+        forceLive = !forceLive;
+        return forceLive;
+    }
+
+    /*
+     * True while the client is applying a pack, and for a short settle time after: it stalls during a resource
+     * reload and catches up on queued packets afterwards, so anything sent then would play bunched together.
+     */
+    public boolean isClientBusy(UUID player) {
+        ClientState state = clients.get(player);
+        if (state == null) return false;
+        if (!state.applying.isEmpty()) return true;
+
+        long loaded = state.lastLoadedNs;
+        return loaded != 0 && System.nanoTime() - loaded < settleNs;
     }
 
     public void stop() {
@@ -507,13 +538,13 @@ public final class RenderManager implements Listener {
         if (state.legacy) {
             LegacyPack pack = legacyPack;
             if (pack == null || !pack.songHashes().contains(song.hash())) return Delivery.UNAVAILABLE;
-            if (pack.pack().sha1().equals(state.loadedLegacySha)) return Delivery.READY;
+            if (pack.pack().sha1().equals(state.loadedLegacySha)) return isClientBusy(player) ? Delivery.PENDING : Delivery.READY;
             if (pack.pack().sha1().equals(state.sentLegacySha) && !state.failed.contains(LEGACY_PACK_ID)) return Delivery.PENDING;
             return Delivery.UNAVAILABLE;
         }
 
         UUID packId = songPackId(song);
-        if (state.loaded.contains(packId)) return Delivery.READY;
+        if (state.loaded.contains(packId)) return isClientBusy(player) ? Delivery.PENDING : Delivery.READY;
         if (state.failed.contains(packId)) return Delivery.UNAVAILABLE;
         if (state.requested.contains(packId)) return Delivery.PENDING;
         return Delivery.NOT_REQUESTED;
@@ -660,12 +691,16 @@ public final class RenderManager implements Listener {
         UUID id = event.getID();
 
         switch (event.getStatus()) {
+            case DOWNLOADED -> state.applying.add(id);
             case SUCCESSFULLY_LOADED -> {
+                state.applying.remove(id);
+                state.lastLoadedNs = System.nanoTime();
                 state.loaded.add(id);
                 state.requested.remove(id);
                 if (state.legacy && id.equals(LEGACY_PACK_ID)) state.loadedLegacySha = state.sentLegacySha;
             }
             case DECLINED, FAILED_DOWNLOAD, INVALID_URL, FAILED_RELOAD, DISCARDED -> {
+                state.applying.remove(id);
                 state.loaded.remove(id);
                 state.requested.remove(id);
                 state.failed.add(id);
