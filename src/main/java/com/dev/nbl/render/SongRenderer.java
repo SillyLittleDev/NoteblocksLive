@@ -24,13 +24,20 @@ import java.util.concurrent.ExecutorService;
  */
 public final class SongRenderer {
     // Bump when the mixing output changes so stale caches are not reused.
-    private static final int RENDER_VERSION = 2;
-    // Soft limiter knee. Below it samples pass unchanged so levels match live notes; above it peaks are
-    // compressed smoothly towards 1.0 (similar to the client's OpenAL output limiter) instead of clipping.
-    private static final float LIMIT_KNEE = 0.8f;
+    private static final int RENDER_VERSION = 3;
+
+    // Output limiter modelled on OpenAL Soft's device limiter (what the client applies to live notes):
+    // look-ahead peak limiting at the threshold, gain released exponentially over ~200 ms.
+    private static final float LIMIT_THRESHOLD = 0.98f;
+    private static final double LIMIT_LOOKAHEAD_S = 0.001;
+    private static final double LIMIT_HOLD_S = 0.002;
+    private static final double LIMIT_RELEASE_S = 0.2;
+
+    // The client frees finished sound channels on its 50 ms tick, so a note's voice is held up to a tick longer.
+    private static final double VOICE_RELEASE_DELAY_S = 0.05;
     private static final double MAX_TAIL_SECONDS = 6.0;
 
-    public record Settings(int sampleRate, long segmentLengthNs, double quality, double gain) {}
+    public record Settings(int sampleRate, long segmentLengthNs, double quality, double gain, int maxVoices) {}
 
     public record Plan(int groupCount, long[] groupTimesNs, int[] groupFirstNote, int[] segmentStartGroups) {}
 
@@ -38,13 +45,15 @@ public final class SongRenderer {
     private final Ffmpeg ffmpeg;
     private final Settings settings;
     private final ExecutorService pool;
+    private final java.util.logging.Logger logger;
     private volatile String lastUnresolved;
 
     public String lastUnresolved() {
         return lastUnresolved;
     }
 
-    public SongRenderer(SoundLibrary library, Ffmpeg ffmpeg, Settings settings, ExecutorService pool) {
+    public SongRenderer(SoundLibrary library, Ffmpeg ffmpeg, Settings settings, ExecutorService pool, java.util.logging.Logger logger) {
+        this.logger = logger;
         this.library = library;
         this.ffmpeg = ffmpeg;
         this.settings = settings;
@@ -109,9 +118,10 @@ public final class SongRenderer {
     public String hash(List<PreciseNotes.PacketPreciseNote> notes) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-1");
-            ByteBuffer header = ByteBuffer.allocate(40);
+            ByteBuffer header = ByteBuffer.allocate(48);
             header.putInt(RENDER_VERSION).putInt(settings.sampleRate()).putLong(settings.segmentLengthNs()).putDouble(settings.quality());
             if (settings.gain() != 1.0) header.putDouble(settings.gain());
+            header.putInt(settings.maxVoices());
             digest.update(header.array(), 0, header.position());
 
             ByteBuffer buffer = ByteBuffer.allocate(20);
@@ -156,11 +166,13 @@ public final class SongRenderer {
             return new RenderedSong(hash, plan.groupCount(), plan.segmentStartGroups(), files);
 
         long seed = Long.parseUnsignedLong(hash, 16);
+        boolean[] audible = simulateVoices(notes, plan, seed);
+        if (audible == null) return null;
 
         List<CompletableFuture<float[]>> mixes = new ArrayList<>(segments);
         for (int i = 0; i < segments; i++) {
             int segment = i;
-            mixes.add(CompletableFuture.supplyAsync(() -> mixSegment(notes, plan, segment, seed), pool));
+            mixes.add(CompletableFuture.supplyAsync(() -> mixSegment(notes, plan, segment, seed, audible), pool));
         }
 
         List<float[]> buffers = new ArrayList<>(segments);
@@ -182,7 +194,7 @@ public final class SongRenderer {
 
             encodes.add(CompletableFuture.runAsync(() -> {
                 try {
-                    softLimit(buffer);
+                    limit(buffer);
 
                     byte[] ogg = ffmpeg.encodeVorbisMono(buffer, settings.sampleRate(), settings.quality());
                     Path tmp = Files.createTempFile(file.getParent(), "seg", ".tmp");
@@ -205,7 +217,59 @@ public final class SongRenderer {
         return new RenderedSong(hash, plan.groupCount(), plan.segmentStartGroups(), files);
     }
 
-    private float[] mixSegment(List<PreciseNotes.PacketPreciseNote> notes, Plan plan, int segment, long seed) {
+    /*
+     * Replays the client's sound channel pool over the whole song: a live note only sounds if a channel is free when
+     * it starts, and keeps the channel until its sample ends. Notes the client would drop are left out of the mix,
+     * otherwise dense songs render far denser (and louder, with a long wash of tails) than they sound live.
+     */
+    private boolean[] simulateVoices(List<PreciseNotes.PacketPreciseNote> notes, Plan plan, long seed) throws IOException {
+        boolean[] audible = new boolean[notes.size()];
+        int maxVoices = settings.maxVoices();
+        int rate = settings.sampleRate();
+        long releaseDelay = Math.round(VOICE_RELEASE_DELAY_S * rate);
+        java.util.PriorityQueue<Long> voices = new java.util.PriorityQueue<>();
+        int dropped = 0;
+        int peak = 0;
+
+        for (int g = 0; g < plan.groupCount(); g++) {
+            long start = Math.round(plan.groupTimesNs()[g] / 1e9 * rate);
+
+            while (!voices.isEmpty() && voices.peek() <= start) voices.poll();
+
+            for (int n = plan.groupFirstNote()[g]; n < plan.groupFirstNote()[g + 1]; n++) {
+                PreciseNotes.PacketPreciseNote note = notes.get(n);
+                SoundLibrary.Sample sample = library.resolve(note.sound().getSoundId().toString(), new Random(seed * 31 + n));
+                if (sample == null) return null;
+
+                // The client skips silent sounds without taking a channel.
+                if (clamp((float) note.volume() * sample.volume(), 0f, 1f) <= 0f) continue;
+
+                if (maxVoices > 0 && voices.size() >= maxVoices) {
+                    dropped++;
+                    continue;
+                }
+
+                float pitch = clamp(note.pitch() * sample.pitch(), 0.5f, 2.0f);
+                voices.add(start + (long) Math.floor((sample.pcm().length - 1) / (double) pitch) + releaseDelay);
+                audible[n] = true;
+                peak = Math.max(peak, voices.size());
+            }
+        }
+
+        if (dropped > 0 && logger != null)
+            logger.fine("Voice limit: " + dropped + " of " + notes.size() + " notes would not sound live (peak " + peak + " voices).");
+
+        lastVoiceStats = new int[]{dropped, notes.size(), peak};
+        return audible;
+    }
+
+    private volatile int[] lastVoiceStats;
+
+    public int[] lastVoiceStats() {
+        return lastVoiceStats;
+    }
+
+    private float[] mixSegment(List<PreciseNotes.PacketPreciseNote> notes, Plan plan, int segment, long seed, boolean[] audible) {
         int[] starts = plan.segmentStartGroups();
         int firstGroup = starts[segment];
         int endGroup = segment + 1 < starts.length ? starts[segment + 1] : plan.groupCount();
@@ -226,6 +290,8 @@ public final class SongRenderer {
                 int offset = (int) Math.round((plan.groupTimesNs()[g] - segmentStartNs) / 1e9 * rate);
 
                 for (int n = plan.groupFirstNote()[g]; n < plan.groupFirstNote()[g + 1]; n++) {
+                    if (!audible[n]) continue;
+
                     PreciseNotes.PacketPreciseNote note = notes.get(n);
                     Random random = new Random(seed * 31 + n);
                     SoundLibrary.Sample sample = library.resolve(note.sound().getSoundId().toString(), random);
@@ -279,16 +345,50 @@ public final class SongRenderer {
         return offset + Math.max(length, 0);
     }
 
-    private static void softLimit(float[] buffer) {
-        float range = 1f - LIMIT_KNEE;
+    /*
+     * Look-ahead peak limiter: the gain drops ahead of any peak above the threshold, is held briefly, then recovers
+     * exponentially. Unlike clipping this ducks the following tails the way the client's output limiter does.
+     */
+    private void limit(float[] buffer) {
+        int rate = settings.sampleRate();
+        int lookahead = Math.max(1, (int) Math.round(LIMIT_LOOKAHEAD_S * rate));
+        int hold = (int) Math.round(LIMIT_HOLD_S * rate);
+        double release = 1.0 - Math.exp(-1.0 / (LIMIT_RELEASE_S * rate));
 
-        for (int i = 0; i < buffer.length; i++) {
-            float x = buffer[i];
-            float magnitude = Math.abs(x);
-            if (magnitude <= LIMIT_KNEE) continue;
+        // Peak of |x| over [i, i + lookahead] using a monotonic deque.
+        int length = buffer.length;
+        float[] windowPeak = new float[length];
+        int[] deque = new int[length + lookahead + 1];
+        int head = 0, tail = 0;
 
-            float limited = LIMIT_KNEE + range * (float) Math.tanh((magnitude - LIMIT_KNEE) / range);
-            buffer[i] = Math.copySign(limited, x);
+        for (int i = length - 1 + lookahead; i >= 0; i--) {
+            if (i < length) {
+                float magnitude = Math.abs(buffer[i]);
+                while (tail > head && Math.abs(buffer[deque[tail - 1]]) <= magnitude) tail--;
+                deque[tail++] = i;
+            }
+
+            while (tail > head && deque[head] > i + lookahead) head++;
+
+            if (i < length) windowPeak[i] = tail > head ? Math.abs(buffer[deque[head]]) : 0f;
+        }
+
+        double gain = 1.0;
+        int holdLeft = 0;
+
+        for (int i = 0; i < length; i++) {
+            double target = windowPeak[i] > LIMIT_THRESHOLD ? LIMIT_THRESHOLD / windowPeak[i] : 1.0;
+
+            if (target < gain) {
+                gain = target;
+                holdLeft = hold;
+            } else if (holdLeft > 0) {
+                holdLeft--;
+            } else {
+                gain = Math.min(target, gain + (1.0 - gain) * release);
+            }
+
+            buffer[i] = (float) (buffer[i] * gain);
         }
     }
 

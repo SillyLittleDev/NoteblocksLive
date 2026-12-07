@@ -204,7 +204,8 @@ public final class RenderManager implements Listener {
                 config.getInt("segment-rendering.sample-rate", 48000),
                 (long) (config.getDouble("segment-rendering.segment-seconds", 8.0) * 1_000_000_000L),
                 config.getDouble("segment-rendering.quality", 3.0),
-                config.getDouble("segment-rendering.gain", 1.0)
+                config.getDouble("segment-rendering.gain", 1.0),
+                config.getInt("segment-rendering.max-voices", 247)
         );
 
         File basePack = new File(plugin.getDataFolder(), "pack-26.2.zip");
@@ -214,7 +215,7 @@ public final class RenderManager implements Listener {
         renderer = CompletableFuture.supplyAsync(() -> {
             try {
                 SoundLibrary library = new SoundLibrary(logger, ffmpeg, settings.sampleRate(), cacheDir, basePack, version);
-                return new SongRenderer(library, ffmpeg, settings, pool);
+                return new SongRenderer(library, ffmpeg, settings, pool, logger);
             } catch (IOException e) {
                 throw new CompletionException(e);
             }
@@ -466,9 +467,12 @@ public final class RenderManager implements Listener {
                 long start = System.nanoTime();
                 RenderedSong song = songRenderer.render(copy, cacheDir.resolve("songs").resolve(h), h);
 
-                if (song != null && (System.nanoTime() - start) > 500_000_000L)
-                    logger.info(String.format("Rendered %s: %d segments, %.1f MB in %.1fs.",
-                            h, song.segmentCount(), song.totalBytes() / 1048576.0, (System.nanoTime() - start) / 1e9));
+                if (song != null && (System.nanoTime() - start) > 500_000_000L) {
+                    int[] voices = songRenderer.lastVoiceStats();
+                    logger.info(String.format("Rendered %s: %d segments, %.1f MB in %.1fs%s.",
+                            h, song.segmentCount(), song.totalBytes() / 1048576.0, (System.nanoTime() - start) / 1e9,
+                            voices == null ? "" : String.format(" (peak %d voices, %d/%d notes over the client limit)", voices[2], voices[0], voices[1])));
+                }
 
                 return song;
             } catch (IOException e) {

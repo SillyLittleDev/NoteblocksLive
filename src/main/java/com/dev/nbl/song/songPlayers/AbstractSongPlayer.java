@@ -69,7 +69,7 @@ public abstract class AbstractSongPlayer {
     private long prepareDeadlineNs;
     private int preparePolls;
     private final Set<UUID> loadingShownTo = ConcurrentHashMap.newKeySet();
-    private static final long ASK_AFTER_NS = TimeUnit.SECONDS.toNanos(3);
+    private static final long ASK_AFTER_NS = TimeUnit.MILLISECONDS.toNanos(1500);
     private static final Map<String, AbstractSongPlayer> PREPARING = new ConcurrentHashMap<>();
 
     // Who started the current song (gets the "still loading" hint). Null for console / automatic starts.
@@ -77,6 +77,7 @@ public abstract class AbstractSongPlayer {
     private long prepareStartNs;
     private boolean skipWaitingForOthers;
     private boolean askSent;
+    private long starterReadySinceNs;
     private String prepareToken;
     private final Map<Object, ListenerState> listenerStates = new ConcurrentHashMap<>();
     private final ArrayList<Target> targetBuffer = new ArrayList<>();
@@ -403,6 +404,7 @@ public abstract class AbstractSongPlayer {
         prepareDeadlineNs = prepareStartNs + renderManager.maxWaitNs();
         skipWaitingForOthers = false;
         askSent = false;
+        starterReadySinceNs = 0;
 
         if (prepareToken != null) PREPARING.remove(prepareToken);
         prepareToken = Long.toString(System.nanoTime() & 0xFFFFFFFFL, 36) + Integer.toString(System.identityHashCode(this), 36);
@@ -455,6 +457,7 @@ public abstract class AbstractSongPlayer {
 
         boolean waiting = !renderSettled;
         List<String> pendingOthers = new ArrayList<>();
+        boolean starterPending = false;
         RenderManager renderManager = RenderManager.get();
         RenderManager.WaitMode mode = renderManager.waitMode();
         UUID starter = requester;
@@ -471,7 +474,7 @@ public abstract class AbstractSongPlayer {
                 if (delivery != RenderManager.Delivery.PENDING) continue;
 
                 if (target.player().equals(starter)) {
-                    waiting = true;
+                    starterPending = true;
                 } else {
                     Player other = Bukkit.getPlayer(target.player());
                     String name = other != null ? other.getName() : target.player().toString();
@@ -489,9 +492,14 @@ public abstract class AbstractSongPlayer {
         // Location based players fill their audience a tick after starting, so always poll at least twice.
         if (preparePolls < 2) waiting = true;
 
+        if (starterPending) waiting = true;
+
+        // Ask once the starter's own audio is ready (so they are in game to see it) and others are still loading.
+        if (renderSettled && !starterPending && starterReadySinceNs == 0) starterReadySinceNs = System.nanoTime();
+
         if (waiting && !timedOut) {
             if (mode == RenderManager.WaitMode.ASK && !askSent && !pendingOthers.isEmpty() && starter != null
-                    && System.nanoTime() - prepareStartNs > ASK_AFTER_NS) {
+                    && starterReadySinceNs != 0 && System.nanoTime() - starterReadySinceNs > ASK_AFTER_NS) {
                 askSent = true;
                 askStarter(starter, pendingOthers);
             }
@@ -539,17 +547,14 @@ public abstract class AbstractSongPlayer {
         long secondsLeft = Math.max(0, (prepareDeadlineNs - System.nanoTime()) / 1_000_000_000L);
 
         Component message = Component.text("\u266B ", NamedTextColor.LIGHT_PURPLE)
-                .append(Component.text("Still loading the music: ", NamedTextColor.GRAY))
-                .append(Component.text(String.join(", ", pending), NamedTextColor.WHITE))
-                .append(Component.text(". Starting anyway in " + secondsLeft + "s. ", NamedTextColor.GRAY))
-                .append(Component.text("[Start now]", NamedTextColor.GREEN, net.kyori.adventure.text.format.TextDecoration.BOLD)
+                .append(Component.text("Other players are still loading this song ", NamedTextColor.GRAY))
+                .append(Component.text("(" + String.join(", ", pending) + ")", NamedTextColor.WHITE))
+                .append(Component.text(". Don't want to wait? ", NamedTextColor.GRAY))
+                .append(Component.text("[Click here]", NamedTextColor.GREEN, net.kyori.adventure.text.format.TextDecoration.BOLD)
                         .clickEvent(net.kyori.adventure.text.event.ClickEvent.runCommand("/songs controls start-now " + prepareToken))
                         .hoverEvent(net.kyori.adventure.text.event.HoverEvent.showText(
                                 Component.text("Start now. Players still loading hear live notes until their audio arrives."))))
-                .append(Component.text(" "))
-                .append(Component.text("[Keep waiting]", NamedTextColor.YELLOW)
-                        .hoverEvent(net.kyori.adventure.text.event.HoverEvent.showText(
-                                Component.text("Change the default with segment-rendering.wait-for-others (ask / always / never)."))));
+                .append(Component.text(" (starts by itself in " + secondsLeft + "s)", NamedTextColor.DARK_GRAY));
 
         player.getScheduler().run(NoteblocksLive.getInstance(), _ -> player.sendMessage(message), null);
     }
