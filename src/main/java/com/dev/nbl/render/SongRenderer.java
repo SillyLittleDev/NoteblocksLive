@@ -24,7 +24,7 @@ import java.util.concurrent.ExecutorService;
  */
 public final class SongRenderer {
     // Bump when the mixing output changes so stale caches are not reused.
-    private static final int RENDER_VERSION = 4;
+    private static final int RENDER_VERSION = 5;
 
     // Output limiter modelled on OpenAL Soft's device limiter (what the client applies to live notes):
     // look-ahead peak limiting at the threshold, gain released exponentially over ~200 ms.
@@ -257,7 +257,8 @@ public final class SongRenderer {
                 }
 
                 float pitch = clamp(note.pitch() * sample.pitch(), 0.5f, 2.0f);
-                voices.add(start + (long) Math.floor((sample.pcm().length - 1) / (double) pitch) + releaseDelay);
+                int step = OpenAlSplineResampler.step(pitch, sample.sampleRate(), rate);
+                voices.add(start + OpenAlSplineResampler.outputLength(sample.pcm().length, step) + releaseDelay);
                 groupNotes.add(new int[]{n, Float.floatToIntBits(gain)});
                 peak = Math.max(peak, voices.size());
             }
@@ -318,7 +319,8 @@ public final class SongRenderer {
 
                     if (gain <= 0f) continue;
 
-                    used = Math.max(used, mixInto(out, offset, sample.pcm(), pitch, gain));
+                    int step = OpenAlSplineResampler.step(pitch, sample.sampleRate(), rate);
+                    used = Math.max(used, OpenAlSplineResampler.mixInto(out, offset, sample.pcm(), step, gain));
                 }
             }
         } catch (IOException e) {
@@ -328,35 +330,6 @@ public final class SongRenderer {
         float[] trimmed = new float[used];
         System.arraycopy(out, 0, trimmed, 0, used);
         return trimmed;
-    }
-
-    /*
-     * Resamples src by the playback rate (pitch) with cubic Hermite interpolation and adds it to out.
-     * Returns the end index written.
-     */
-    private static int mixInto(float[] out, int offset, float[] src, float pitch, float gain) {
-        if (src.length == 0 || offset >= out.length) return offset;
-
-        int length = (int) Math.min(out.length - offset, Math.floor((src.length - 1) / (double) pitch));
-        double position = 0;
-
-        for (int i = 0; i < length; i++, position += pitch) {
-            int index = (int) position;
-            float t = (float) (position - index);
-
-            float xm1 = src[Math.max(0, index - 1)];
-            float x0 = src[index];
-            float x1 = src[Math.min(src.length - 1, index + 1)];
-            float x2 = src[Math.min(src.length - 1, index + 2)];
-
-            float c1 = 0.5f * (x1 - xm1);
-            float c2 = xm1 - 2.5f * x0 + 2f * x1 - 0.5f * x2;
-            float c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
-
-            out[offset + i] += gain * (((c3 * t + c2) * t + c1) * t + x0);
-        }
-
-        return offset + Math.max(length, 0);
     }
 
     /*

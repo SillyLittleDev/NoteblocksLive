@@ -36,6 +36,8 @@ segment-rendering:
   segment-seconds: 8
   # Vorbis quality (-1 to 10). The client only plays Ogg Vorbis, so lossless is not possible; 10 is near-transparent.
   quality: 10
+  # Output rate of players' sound devices (OpenAL usually mixes at 48000). Notes are resampled straight to this rate
+  # with the client's own resampler, and segments at this rate play back unchanged on matching devices.
   sample-rate: 48000
   # Loudness of rendered audio relative to live notes (1.0 = same). Changing it re-renders songs.
   gain: 1.0

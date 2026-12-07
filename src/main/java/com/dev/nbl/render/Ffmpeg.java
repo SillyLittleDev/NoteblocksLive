@@ -54,11 +54,14 @@ public final class Ffmpeg {
         }
     }
 
-    public float[] decodeMono(byte[] encoded, int sampleRate) throws IOException {
+    /*
+     * Decodes to mono float samples at the file's own sample rate (no resampling).
+     */
+    public float[] decodeMono(byte[] encoded) throws IOException {
         byte[] raw = run(List.of(
                 executable, "-hide_banner", "-loglevel", "error", "-threads", "1",
                 "-i", "pipe:0",
-                "-f", "f32le", "-ac", "1", "-ar", Integer.toString(sampleRate),
+                "-f", "f32le", "-ac", "1",
                 "pipe:1"
         ), encoded, 60);
 

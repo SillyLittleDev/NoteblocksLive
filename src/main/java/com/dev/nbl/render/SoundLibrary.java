@@ -34,7 +34,9 @@ public final class SoundLibrary {
 
     public record Variant(String file, float volume, float pitch, int weight, String eventRef) {}
 
-    public record Sample(float[] pcm, float volume, float pitch) {}
+    public record Sample(float[] pcm, int sampleRate, float volume, float pitch) {}
+
+    private record Pcm(float[] samples, int sampleRate) {}
 
     private final Logger logger;
     private final Ffmpeg ffmpeg;
@@ -48,7 +50,7 @@ public final class SoundLibrary {
     private final Map<String, List<Variant>> events = new HashMap<>();
     private final Map<String, String> packFiles = new HashMap<>(); // "ns:path" -> zip entry name
     private final Map<String, String> vanillaObjects = new HashMap<>(); // "minecraft/sounds/x.ogg" -> hash
-    private final Map<String, float[]> pcmCache = new ConcurrentHashMap<>();
+    private final Map<String, Pcm> pcmCache = new ConcurrentHashMap<>();
     private final File packZip;
 
     public SoundLibrary(Logger logger, Ffmpeg ffmpeg, int sampleRate, Path cacheDir, File packZip, String minecraftVersion) throws IOException {
@@ -209,26 +211,52 @@ public final class SoundLibrary {
         if (chosen.eventRef() != null)
             return resolve(chosen.eventRef(), random, volume * chosen.volume(), pitch * chosen.pitch(), depth + 1);
 
-        float[] pcm = loadPcm(chosen.file());
+        Pcm pcm = loadPcm(chosen.file());
         if (pcm == null) return null;
 
-        return new Sample(pcm, volume * chosen.volume(), pitch * chosen.pitch());
+        return new Sample(pcm.samples(), pcm.sampleRate(), volume * chosen.volume(), pitch * chosen.pitch());
     }
 
     public boolean canResolve(String eventId) {
         return events.containsKey(qualify(eventId));
     }
 
-    private float[] loadPcm(String file) throws IOException {
-        float[] cached = pcmCache.get(file);
+    private Pcm loadPcm(String file) throws IOException {
+        Pcm cached = pcmCache.get(file);
         if (cached != null) return cached;
 
         byte[] encoded = loadFile(file);
         if (encoded == null) return null;
 
-        float[] pcm = ffmpeg.decodeMono(encoded, sampleRate);
+        int rate = vorbisSampleRate(encoded);
+        if (rate <= 0) throw new IOException("Not an Ogg Vorbis file: " + file);
+
+        float[] samples = ffmpeg.decodeMono(encoded);
+
+        // The client stores decoded sounds as 16-bit (ChunkedSampleByteBuf) and OpenAL reads them back as /32768.
+        for (int i = 0; i < samples.length; i++) {
+            int value = (int) (samples[i] * 32767.5f - 0.5f);
+            value = Math.max(-32768, Math.min(32767, value));
+            samples[i] = value * (1.0f / 32768.0f);
+        }
+
+        Pcm pcm = new Pcm(samples, rate);
         pcmCache.put(file, pcm);
         return pcm;
+    }
+
+    /*
+     * Sample rate from the Vorbis identification header ("\x01vorbis", version, channels, rate).
+     */
+    private static int vorbisSampleRate(byte[] data) {
+        for (int i = 0; i + 16 < data.length && i < 4096; i++) {
+            if (data[i] == 1 && data[i + 1] == 'v' && data[i + 2] == 'o' && data[i + 3] == 'r'
+                    && data[i + 4] == 'b' && data[i + 5] == 'i' && data[i + 6] == 's') {
+                int r = i + 12;
+                return (data[r] & 0xFF) | (data[r + 1] & 0xFF) << 8 | (data[r + 2] & 0xFF) << 16 | (data[r + 3] & 0xFF) << 24;
+            }
+        }
+        return -1;
     }
 
     private byte[] loadFile(String file) throws IOException {
