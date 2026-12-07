@@ -24,8 +24,10 @@ import java.util.concurrent.ExecutorService;
  */
 public final class SongRenderer {
     // Bump when the mixing output changes so stale caches are not reused.
-    private static final int RENDER_VERSION = 1;
-    private static final float MAX_PEAK = 0.98f;
+    private static final int RENDER_VERSION = 2;
+    // Soft limiter knee. Below it samples pass unchanged so levels match live notes; above it peaks are
+    // compressed smoothly towards 1.0 (similar to the client's OpenAL output limiter) instead of clipping.
+    private static final float LIMIT_KNEE = 0.8f;
     private static final double MAX_TAIL_SECONDS = 6.0;
 
     public record Settings(int sampleRate, long segmentLengthNs, double quality) {}
@@ -161,20 +163,16 @@ public final class SongRenderer {
         }
 
         List<float[]> buffers = new ArrayList<>(segments);
-        float peak = 0;
 
         try {
             for (CompletableFuture<float[]> mix : mixes) {
                 float[] buffer = mix.join();
                 if (buffer == null) return null;
                 buffers.add(buffer);
-                for (float sample : buffer) peak = Math.max(peak, Math.abs(sample));
             }
         } catch (CompletionException e) {
             throw unwrap(e);
         }
-
-        float gain = peak > MAX_PEAK ? MAX_PEAK / peak : 1f;
 
         List<CompletableFuture<Void>> encodes = new ArrayList<>(segments);
         for (int i = 0; i < segments; i++) {
@@ -183,7 +181,7 @@ public final class SongRenderer {
 
             encodes.add(CompletableFuture.runAsync(() -> {
                 try {
-                    if (gain != 1f) for (int s = 0; s < buffer.length; s++) buffer[s] *= gain;
+                    softLimit(buffer);
 
                     byte[] ogg = ffmpeg.encodeVorbisMono(buffer, settings.sampleRate(), settings.quality());
                     Path tmp = Files.createTempFile(file.getParent(), "seg", ".tmp");
@@ -278,6 +276,19 @@ public final class SongRenderer {
         }
 
         return offset + Math.max(length, 0);
+    }
+
+    private static void softLimit(float[] buffer) {
+        float range = 1f - LIMIT_KNEE;
+
+        for (int i = 0; i < buffer.length; i++) {
+            float x = buffer[i];
+            float magnitude = Math.abs(x);
+            if (magnitude <= LIMIT_KNEE) continue;
+
+            float limited = LIMIT_KNEE + range * (float) Math.tanh((magnitude - LIMIT_KNEE) / range);
+            buffer[i] = Math.copySign(limited, x);
+        }
     }
 
     private static float clamp(float value, float min, float max) {

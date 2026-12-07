@@ -16,6 +16,7 @@ import io.netty.channel.Channel;
 import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.title.Title;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
@@ -59,6 +60,15 @@ public abstract class AbstractSongPlayer {
     private RenderedSong renderedSong;
     private long songSession;
     private boolean naturalEnd;
+
+    // Preparation phase: the song waits for its render and listeners' packs before the first note.
+    private static final long PREPARE_POLL_MS = 250;
+    private ScheduledTask prepareTask;
+    private boolean preparing;
+    private boolean renderSettled;
+    private long prepareDeadlineNs;
+    private int preparePolls;
+    private final Set<UUID> loadingShownTo = ConcurrentHashMap.newKeySet();
     private final Map<Object, ListenerState> listenerStates = new ConcurrentHashMap<>();
     private final ArrayList<Target> targetBuffer = new ArrayList<>();
 
@@ -116,6 +126,11 @@ public abstract class AbstractSongPlayer {
         paused = false;
         for (ListenerState state : listenerStates.values()) state.segment = -1;
 
+        if (preparing) {
+            startPreparePolling();
+            return;
+        }
+
         if (nextGroupToQueue == noteGroups.size()) {
             finishPlayback(playbackGeneration);
             return;
@@ -140,6 +155,8 @@ public abstract class AbstractSongPlayer {
         if (!naturalEnd) stopSegmentSounds();
         listenerStates.clear();
         renderedSong = null;
+        preparing = false;
+        clearLoading();
 
         clearPlaybackState();
     }
@@ -164,8 +181,7 @@ public abstract class AbstractSongPlayer {
             return;
         }
 
-        requestRender(notes, session);
-        queueLookahead(playbackGeneration);
+        if (!beginPreparing(notes, session)) queueLookahead(playbackGeneration);
 
         if (nowPlayingMessage) {
             Component nowPlayingMessage = nowPlayingPrefix
@@ -312,26 +328,127 @@ public abstract class AbstractSongPlayer {
         return new WrapperPlayServerEntitySoundEffect(sound, SoundCategory.RECORD, target.entityId(), volume, pitch);
     }
 
-    private void requestRender(ArrayList<PreciseNotes.PacketPreciseNote> notes, long session) {
+    /*
+     * Starts rendering the song and holds playback until listeners have its audio (or the wait times out).
+     * Returns false if the song should start right away with live notes.
+     */
+    private boolean beginPreparing(ArrayList<PreciseNotes.PacketPreciseNote> notes, long session) {
         RenderManager renderManager = RenderManager.get();
-        if (renderManager == null || !renderManager.isEnabled() || speed != 1f) return;
+        if (renderManager == null || !renderManager.isEnabled() || speed != 1f) return false;
 
         int groupCount = noteGroups.size();
 
-        renderManager.prepare(notes).thenAccept(rendered -> {
-            if (rendered == null) return;
+        preparing = true;
+        renderSettled = false;
+        preparePolls = 0;
+        prepareDeadlineNs = System.nanoTime() + renderManager.maxWaitNs();
 
+        renderManager.prepare(notes).whenComplete((rendered, error) -> {
             synchronized (this) {
-                if (session != songSession || noteGroups == null || speed != 1f || playbackSpeed != 1f) return;
-                if (rendered.groupCount() != groupCount || noteGroups.size() != groupCount) return;
+                if (session != songSession) return;
 
-                renderedSong = rendered;
+                if (rendered != null && noteGroups != null && speed == 1f && playbackSpeed == 1f
+                        && rendered.groupCount() == groupCount && noteGroups.size() == groupCount) {
+                    renderedSong = rendered;
+                }
 
-                targetBuffer.clear();
-                collectTargets(targetBuffer);
-                for (Target target : targetBuffer) renderManager.requestDelivery(target.player(), rendered);
+                renderSettled = true;
             }
         });
+
+        startPreparePolling();
+        return true;
+    }
+
+    private void startPreparePolling() {
+        if (prepareTask != null) prepareTask.cancel();
+
+        long generation = playbackGeneration;
+
+        prepareTask = Bukkit.getAsyncScheduler().runAtFixedRate(
+                NoteblocksLive.getInstance(),
+                task -> {
+                    if (!pollPreparing(generation)) task.cancel();
+                },
+                0,
+                PREPARE_POLL_MS,
+                TimeUnit.MILLISECONDS
+        );
+    }
+
+    /*
+     * Returns false once polling should stop.
+     */
+    private synchronized boolean pollPreparing(long generation) {
+        if (generation != playbackGeneration || !preparing || paused || noteGroups == null) return false;
+
+        preparePolls++;
+        boolean timedOut = System.nanoTime() > prepareDeadlineNs;
+
+        targetBuffer.clear();
+        collectTargets(targetBuffer);
+
+        boolean waiting = !renderSettled;
+
+        if (renderSettled && renderedSong != null) {
+            RenderManager renderManager = RenderManager.get();
+
+            for (Target target : targetBuffer) {
+                switch (renderManager.delivery(target.player(), renderedSong)) {
+                    case NOT_REQUESTED -> {
+                        renderManager.requestDelivery(target.player(), renderedSong);
+                        waiting = true;
+                    }
+                    case PENDING -> waiting = true;
+                    default -> {}
+                }
+            }
+        }
+
+        // Location based players fill their audience a tick after starting, so always poll at least twice.
+        if (preparePolls < 2) waiting = true;
+
+        if (waiting && !timedOut) {
+            showLoading(targetBuffer);
+            return true;
+        }
+
+        preparing = false;
+        prepareTask = null;
+        clearLoading();
+
+        songStartNs = System.nanoTime();
+        queueLookahead(playbackGeneration);
+        return false;
+    }
+
+    private void showLoading(List<Target> targets) {
+        Title title = Title.title(
+                Component.text(RenderManager.LOADING_TEXT, NamedTextColor.LIGHT_PURPLE),
+                Component.empty(),
+                Title.Times.times(java.time.Duration.ZERO, java.time.Duration.ofMillis(1500), java.time.Duration.ofMillis(300))
+        );
+
+        Plugin plugin = NoteblocksLive.getInstance();
+
+        for (Target target : targets) {
+            Player player = Bukkit.getPlayer(target.player());
+            if (player == null) continue;
+
+            loadingShownTo.add(target.player());
+            player.getScheduler().run(plugin, _ -> player.showTitle(title), null);
+        }
+    }
+
+    private void clearLoading() {
+        Plugin plugin = NoteblocksLive.getInstance();
+
+        for (UUID uuid : loadingShownTo) {
+            Player player = Bukkit.getPlayer(uuid);
+            if (player != null) player.getScheduler().run(plugin, _ -> player.clearTitle(), null);
+        }
+
+        loadingShownTo.clear();
     }
 
     private void stopSegmentSounds() {
@@ -403,6 +520,11 @@ public abstract class AbstractSongPlayer {
     }
 
     private void cancelPlaybackTasks() {
+        if (prepareTask != null) {
+            prepareTask.cancel();
+            prepareTask = null;
+        }
+
         if (songTask != null) {
             songTask.cancel();
             songTask = null;
@@ -461,6 +583,25 @@ public abstract class AbstractSongPlayer {
 
     protected synchronized void updateGroups() {
         if (paused || noteGroups == null || noteGroups.isEmpty() || speed <= 0) return;
+
+        if (preparing) {
+            // Not started yet: drop the render and start with live notes at the new speed.
+            preparing = false;
+            renderedSong = null;
+            clearLoading();
+            playbackGeneration++;
+            cancelPlaybackTasks();
+
+            ArrayList<TimedNoteGroup> rescaled = new ArrayList<>();
+            for (TimedNoteGroup group : noteGroups)
+                rescaled.add(new TimedNoteGroup((long) (group.timeNs() * playbackSpeed / speed), group.notes(), group.index()));
+
+            noteGroups = rescaled;
+            playbackSpeed = speed;
+            songStartNs = System.nanoTime();
+            queueLookahead(playbackGeneration);
+            return;
+        }
 
         long nowNs = System.nanoTime();
         long elapsedNs = Math.max(0L, nowNs - songStartNs);

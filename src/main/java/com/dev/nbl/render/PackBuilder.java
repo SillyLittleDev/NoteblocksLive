@@ -17,6 +17,8 @@ import java.security.NoSuchAlgorithmException;
 import java.util.Enumeration;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
@@ -41,6 +43,11 @@ public final class PackBuilder {
      * base pack's entries are included as well (used for clients that can only hold a single server pack).
      */
     public static BuiltPack build(Path target, File basePack, boolean includeBase, List<RenderedSong> songs) throws IOException {
+        return build(target, basePack, includeBase, songs, Map.of());
+    }
+
+    public static BuiltPack build(Path target, File basePack, boolean includeBase, List<RenderedSong> songs,
+                                  Map<String, byte[]> extraEntries) throws IOException {
         Files.createDirectories(target.getParent());
         Path tmp = Files.createTempFile(target.getParent(), "pack", ".tmp");
 
@@ -67,7 +74,7 @@ public final class PackBuilder {
                         ZipEntry entry = entries.nextElement();
                         if (entry.isDirectory()) continue;
 
-                        zip.putNextEntry(new ZipEntry(entry.getName()));
+                        zip.putNextEntry(entry(entry.getName()));
                         try (InputStream in = base.getInputStream(entry)) {
                             in.transferTo(zip);
                         }
@@ -79,7 +86,7 @@ public final class PackBuilder {
             }
 
             if (!wroteMeta) {
-                zip.putNextEntry(new ZipEntry("pack.mcmeta"));
+                zip.putNextEntry(entry("pack.mcmeta"));
                 zip.write(metaFrom(basePack).getBytes(StandardCharsets.UTF_8));
                 zip.closeEntry();
             }
@@ -98,20 +105,35 @@ public final class PackBuilder {
                     event.add("sounds", sounds);
                     soundsJson.add(song.eventName(i), event);
 
-                    zip.putNextEntry(new ZipEntry("assets/" + RenderedSong.NAMESPACE + "/sounds/" + song.filePath(i) + ".ogg"));
+                    zip.putNextEntry(entry("assets/" + RenderedSong.NAMESPACE + "/sounds/" + song.filePath(i) + ".ogg"));
                     Files.copy(song.files().get(i), zip);
                     zip.closeEntry();
                 }
             }
 
-            zip.putNextEntry(new ZipEntry("assets/" + RenderedSong.NAMESPACE + "/sounds.json"));
-            zip.write(soundsJson.toString().getBytes(StandardCharsets.UTF_8));
-            zip.closeEntry();
+            if (!songs.isEmpty()) {
+                zip.putNextEntry(entry("assets/" + RenderedSong.NAMESPACE + "/sounds.json"));
+                zip.write(soundsJson.toString().getBytes(StandardCharsets.UTF_8));
+                zip.closeEntry();
+            }
+
+            for (Map.Entry<String, byte[]> entry : new TreeMap<>(extraEntries).entrySet()) {
+                zip.putNextEntry(entry(entry.getKey()));
+                zip.write(entry.getValue());
+                zip.closeEntry();
+            }
         }
 
         Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
 
         return new BuiltPack(target, HexFormat.of().formatHex(sha1.digest()), Files.size(target));
+    }
+
+    // Fixed timestamps keep the pack's SHA-1 stable across rebuilds, so clients don't re-download unchanged packs.
+    private static ZipEntry entry(String name) {
+        ZipEntry entry = new ZipEntry(name);
+        entry.setTime(315532800000L);
+        return entry;
     }
 
     private static String metaFrom(File basePack) {

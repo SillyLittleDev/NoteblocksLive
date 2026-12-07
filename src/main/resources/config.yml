@@ -37,6 +37,10 @@ segment-rendering:
   # Vorbis quality (-1 to 10).
   quality: 3
   sample-rate: 48000
+  # When a song starts, playback waits (showing "Loading Music") until it is rendered and every listener has loaded
+  # its audio, so the whole song plays from the pack. After this many seconds it starts anyway; listeners without the
+  # audio hear live notes.
+  max-wait-seconds: 30
   pack-server:
     bind: 0.0.0.0
     port: 25580

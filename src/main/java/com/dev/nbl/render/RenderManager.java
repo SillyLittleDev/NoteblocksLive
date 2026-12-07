@@ -25,6 +25,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import com.google.gson.JsonObject;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -46,6 +47,27 @@ public final class RenderManager implements Listener {
     private static final UUID LEGACY_PACK_ID = UUID.nameUUIDFromBytes("noteblockslive:legacy-pack".getBytes(StandardCharsets.UTF_8));
 
     private static RenderManager instance;
+
+    public enum Delivery {
+        // Audio is loaded on the client.
+        READY,
+        // A pack with the audio is on its way (downloading / applying).
+        PENDING,
+        // Nothing sent yet; requestDelivery() will push it.
+        NOT_REQUESTED,
+        // This client will not get the audio (declined, failed, or legacy pack without this song).
+        UNAVAILABLE
+    }
+
+    // Text shown on the client while song packs download / apply, and in-game while a song is being prepared.
+    public static final String LOADING_TEXT = "Loading Music \u266B";
+    private static final List<String> LOADING_LANG_KEYS = List.of(
+            "download.pack.title", "multiplayer.applyingPack", "resourcepack.downloading"
+    );
+    private static final List<String> LANGUAGES = List.of(
+            "en_us", "en_gb", "en_ca", "en_au", "zh_cn", "zh_tw", "zh_hk", "lzh", "ja_jp", "ko_kr",
+            "de_de", "fr_fr", "es_es", "es_mx", "pt_br", "pt_pt", "ru_ru", "it_it", "pl_pl", "uk_ua"
+    );
 
     private final NoteblocksLive plugin;
     private final Logger logger;
@@ -70,6 +92,8 @@ public final class RenderManager implements Listener {
     private final AtomicLong legacyGeneration = new AtomicLong();
 
     private volatile LegacyPack legacyPack;
+    private volatile PackBuilder.BuiltPack basePack;
+    private long maxWaitNs;
 
     private record LegacyPack(PackBuilder.BuiltPack pack, Set<String> songHashes, String url) {}
 
@@ -141,6 +165,7 @@ public final class RenderManager implements Listener {
         publicUrl = config.getString("segment-rendering.pack-server.public-url", "").trim();
         if (publicUrl.endsWith("/")) publicUrl = publicUrl.substring(0, publicUrl.length() - 1);
 
+        maxWaitNs = (long) (config.getDouble("segment-rendering.max-wait-seconds", 30) * 1_000_000_000L);
         legacyEnabled = config.getBoolean("segment-rendering.legacy-pack.enabled", true);
         legacyMaxBytes = (long) (config.getDouble("segment-rendering.legacy-pack.max-size-mb", 200) * 1024 * 1024);
 
@@ -163,6 +188,8 @@ public final class RenderManager implements Listener {
             }
         }, batch);
 
+        CompletableFuture.runAsync(this::buildBasePack, batch);
+
         renderer.whenComplete((r, error) -> {
             if (error != null) logger.log(Level.SEVERE, "Segment rendering unavailable: failed to load sound assets.", error);
         });
@@ -171,6 +198,50 @@ public final class RenderManager implements Listener {
 
         logger.info("Segment rendering enabled (ffmpeg: " + ffmpeg.executable() + ", " + threads
                 + " render threads, pack server port " + packServer.port() + ").");
+    }
+
+    public long maxWaitNs() {
+        return maxWaitNs;
+    }
+
+    static Map<String, byte[]> loadingLangEntries() {
+        JsonObject strings = new JsonObject();
+        for (String key : LOADING_LANG_KEYS) strings.addProperty(key, LOADING_TEXT);
+        byte[] json = strings.toString().getBytes(StandardCharsets.UTF_8);
+
+        Map<String, byte[]> entries = new HashMap<>();
+        for (String language : LANGUAGES) entries.put("assets/minecraft/lang/" + language + ".json", json);
+        return entries;
+    }
+
+    /*
+     * The default instrument pack plus the loading text, served from the pack server so the text is already in
+     * place when song packs download later.
+     */
+    private void buildBasePack() {
+        try {
+            File source = new File(plugin.getDataFolder(), "pack-26.2.zip");
+            PackBuilder.BuiltPack built = PackBuilder.build(packDir.resolve("base-building.zip"), source, true, List.of(), loadingLangEntries());
+            Path finalFile = packDir.resolve("base-" + built.sha1().substring(0, 16) + ".zip");
+            Files.move(built.file(), finalFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            basePack = new PackBuilder.BuiltPack(finalFile, built.sha1(), built.size());
+        } catch (IOException e) {
+            logger.log(Level.WARNING, "Could not build the self-hosted base pack; using the default download.", e);
+        }
+    }
+
+    /*
+     * The default pack to send to newer clients on join, or null to use the plugin's built-in GitHub download.
+     */
+    public ResourcePackInfo basePackInfo(Player player, UUID id) {
+        PackBuilder.BuiltPack pack = basePack;
+        if (!enabled || pack == null) return null;
+
+        return ResourcePackInfo.resourcePackInfo()
+                .id(id)
+                .uri(packUri(player, pack.file().getFileName().toString()))
+                .hash(pack.sha1())
+                .build();
     }
 
     public void stop() {
@@ -259,7 +330,7 @@ public final class RenderManager implements Listener {
 
         try {
             File basePack = new File(plugin.getDataFolder(), "pack-26.2.zip");
-            PackBuilder.BuiltPack built = PackBuilder.build(packDir.resolve("legacy-building.zip"), basePack, true, included);
+            PackBuilder.BuiltPack built = PackBuilder.build(packDir.resolve("legacy-building.zip"), basePack, true, included, loadingLangEntries());
             Path finalFile = packDir.resolve("legacy-" + built.sha1().substring(0, 16) + ".zip");
             Files.move(built.file(), finalFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             PackBuilder.BuiltPack pack = new PackBuilder.BuiltPack(finalFile, built.sha1(), built.size());
@@ -321,6 +392,8 @@ public final class RenderManager implements Listener {
                     Files.deleteIfExists(pack);
                 else if (name.startsWith("legacy-") && current != null && !pack.equals(current.pack().file()))
                     Files.deleteIfExists(pack);
+                else if (name.startsWith("base-") && basePack != null && !pack.equals(basePack.file()))
+                    Files.deleteIfExists(pack);
             }
         } catch (IOException e) {
             logger.log(Level.FINE, "Pack cache prune failed", e);
@@ -378,6 +451,25 @@ public final class RenderManager implements Listener {
         return state.loaded.contains(songPackId(song));
     }
 
+    public Delivery delivery(UUID player, RenderedSong song) {
+        ClientState state = clients.get(player);
+        if (state == null || song == null) return Delivery.UNAVAILABLE;
+
+        if (state.legacy) {
+            LegacyPack pack = legacyPack;
+            if (pack == null || !pack.songHashes().contains(song.hash())) return Delivery.UNAVAILABLE;
+            if (pack.pack().sha1().equals(state.loadedLegacySha)) return Delivery.READY;
+            if (pack.pack().sha1().equals(state.sentLegacySha) && !state.failed.contains(LEGACY_PACK_ID)) return Delivery.PENDING;
+            return Delivery.UNAVAILABLE;
+        }
+
+        UUID packId = songPackId(song);
+        if (state.loaded.contains(packId)) return Delivery.READY;
+        if (state.failed.contains(packId)) return Delivery.UNAVAILABLE;
+        if (state.requested.contains(packId)) return Delivery.PENDING;
+        return Delivery.NOT_REQUESTED;
+    }
+
     /*
      * Makes sure the listener will get the song's audio. For newer clients this pushes the song pack once.
      */
@@ -405,7 +497,7 @@ public final class RenderManager implements Listener {
                     .replace(false)
                     .required(false)
                     .packs(ResourcePackInfo.resourcePackInfo().id(packId).uri(uri).hash(pack.sha1()))
-                    .prompt(Component.text("Smooth playback audio for the current song.", NamedTextColor.WHITE))
+                    .prompt(Component.text(LOADING_TEXT, NamedTextColor.LIGHT_PURPLE))
                     .build();
 
             player.getScheduler().run(plugin, _ -> player.sendResourcePacks(request), null);
@@ -416,7 +508,7 @@ public final class RenderManager implements Listener {
         return songPacks.computeIfAbsent(song.hash(), hash -> CompletableFuture.supplyAsync(() -> {
             try {
                 return PackBuilder.build(packDir.resolve("song-" + hash + ".zip"),
-                        new File(plugin.getDataFolder(), "pack-26.2.zip"), false, List.of(song));
+                        new File(plugin.getDataFolder(), "pack-26.2.zip"), false, List.of(song), loadingLangEntries());
             } catch (IOException e) {
                 throw new CompletionException(e);
             }
@@ -475,7 +567,7 @@ public final class RenderManager implements Listener {
                         .id(LEGACY_PACK_ID)
                         .uri(packUri(player, pack.url()))
                         .hash(pack.pack().sha1()))
-                .prompt(Component.text("Would you like to enable the resource pack for MC Midi?", NamedTextColor.WHITE)
+                .prompt(Component.text("Would you like to enable the resource pack for NoteblocksLive?", NamedTextColor.WHITE)
                         .append(Component.newline())
                         .append(Component.text("It includes pre-rendered songs for smooth playback.", NamedTextColor.GRAY)))
                 .build();

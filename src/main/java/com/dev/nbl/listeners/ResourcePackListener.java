@@ -32,6 +32,19 @@ public class ResourcePackListener implements Listener {
 
         if (!plugin.enableDefaultResourcePack || sentLegacyPack) return;
 
+        // Prefer the self-hosted copy of the default pack, which also carries the "Loading Music" texts.
+        ResourcePackInfo selfHosted = renderManager.basePackInfo(event.getPlayer(), uuid);
+
+        if (selfHosted != null) {
+            Audience.audience(event.getPlayer()).sendResourcePacks(ResourcePackRequest.resourcePackRequest()
+                    .replace(false)
+                    .required(plugin.requireResourcePack)
+                    .packs(selfHosted)
+                    .prompt(pack.prompt())
+                    .build());
+            return;
+        }
+
         Audience.audience(event.getPlayer()).sendResourcePacks(pack);
     }
 
