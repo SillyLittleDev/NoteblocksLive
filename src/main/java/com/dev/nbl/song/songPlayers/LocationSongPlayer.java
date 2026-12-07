@@ -16,6 +16,9 @@ import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
 
 import java.util.ArrayList;
+import java.util.Map;
+import java.util.List;
+import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -121,10 +124,15 @@ public class LocationSongPlayer extends AbstractSongPlayer {
                         plugin,
                         location,
                         _ -> {
-                            listeners.clear();
-                            players.clear();
+                            Set<UUID> nearby = new HashSet<>();
 
-                            for (Player player : location.getWorld().getNearbyPlayers(location, radius)) addPlayer(player);
+                            for (Player player : location.getWorld().getNearbyPlayers(location, radius)) {
+                                nearby.add(player.getUniqueId());
+                                addPlayer(player);
+                            }
+
+                            listeners.keySet().retainAll(nearby);
+                            players.removeIf(p -> !nearby.contains(p.getUniqueId()));
                         },
                         1L,
                         5L
@@ -137,19 +145,8 @@ public class LocationSongPlayer extends AbstractSongPlayer {
     }
 
     @Override
-    protected void playPacketNote(PreciseNotes.PacketPreciseNote note) {
-        if (listeners.isEmpty()) return;
-
-        var packet = new WrapperPlayServerSoundEffect(
-                note.sound(),
-                SoundCategory.RECORD,
-                position,
-                (float) note.volume() * this.volume,
-                note.pitch()
-        );
-
-        for (User user : listeners.values()) {
-            if (user != null) user.sendPacket(packet);
-        }
+    protected void collectTargets(List<Target> out) {
+        for (Map.Entry<UUID, User> entry : listeners.entrySet())
+            out.add(Target.positioned(entry.getKey(), entry.getKey(), entry.getValue(), position));
     }
 }

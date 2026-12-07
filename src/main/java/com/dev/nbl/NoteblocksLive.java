@@ -1,6 +1,7 @@
 package com.dev.nbl;
 
 import com.dev.nbl.listeners.RenameListener;
+import com.dev.nbl.render.RenderManager;
 import com.dev.nbl.song.songPlayers.*;
 import com.github.retrooper.packetevents.PacketEvents;
 import com.dev.nbl.commands.SongCommand;
@@ -43,6 +44,7 @@ public final class NoteblocksLive extends JavaPlugin {
     public boolean normalizeSongVolume = true;
 
     private ResourcePackListener resourcePackListener;
+    private RenderManager renderManager;
 
     @Override
     public void onLoad() {
@@ -72,7 +74,8 @@ public final class NoteblocksLive extends JavaPlugin {
 
         PlayerLeaveJoinListener playerLeaveJoinListener = new PlayerLeaveJoinListener(this);
         RenameListener renameListener = new RenameListener(songManager);
-        resourcePackListener = new ResourcePackListener(this);
+        renderManager = new RenderManager(this);
+        resourcePackListener = new ResourcePackListener(this, renderManager);
 
         PluginManager pm = Bukkit.getPluginManager();
 
@@ -80,6 +83,7 @@ public final class NoteblocksLive extends JavaPlugin {
         pm.registerEvents(new EveryPlayerListener(this), this);
         pm.registerEvents(resourcePackListener, this);
         pm.registerEvents(renameListener, this);
+        pm.registerEvents(renderManager, this);
 
         getLifecycleManager().registerEventHandler(LifecycleEvents.COMMANDS, event -> {
             Commands commands = event.registrar();
@@ -89,11 +93,13 @@ public final class NoteblocksLive extends JavaPlugin {
 
         saveResource("pack-26.2.zip", false);
 
+        renderManager.start();
         reload();
     }
 
     @Override
     public void onDisable() {
+        if (renderManager != null) renderManager.stop();
         PacketEvents.getAPI().terminate();
     }
 
@@ -117,6 +123,7 @@ public final class NoteblocksLive extends JavaPlugin {
         AbstractSongPlayer.nowPlayingSuffix = MiniMessage.miniMessage().deserialize(getConfig().getString("now-playing.suffix", "<light_purple> ♫</light_purple>"));
 
         resourcePackListener.reloadPackRequest();
+        renderManager.onSongsReloaded();
     }
 
     public HashMap<Player, IndividualSongPlayer> getSongPlayers() {
@@ -164,7 +171,10 @@ public final class NoteblocksLive extends JavaPlugin {
     public void playSong(Player player, String song, int loop) {
         if (!songPlayers.containsKey(player)) songPlayers.put(player, new IndividualSongPlayer(player));
 
+        leaveAllListening(player);
+
         IndividualSongPlayer sp = songPlayers.get(player);
+        sp.setRequester(player);
         sp.startSong(song);
         sp.setLoops(loop);
 
@@ -181,9 +191,34 @@ public final class NoteblocksLive extends JavaPlugin {
     }
 
     public void playSong(Player player, ArrayList<PreciseNotes.PacketPreciseNote> notes, String name) {
+        playSong(player, notes, name, null);
+    }
+
+    public void playSong(Player player, ArrayList<PreciseNotes.PacketPreciseNote> notes, String name, org.bukkit.command.CommandSender requester) {
         if (!songPlayers.containsKey(player)) songPlayers.put(player, new IndividualSongPlayer(player));
 
-        songPlayers.get(player).startSong(notes, name);
+        leaveAllListening(player);
+
+        IndividualSongPlayer sp = songPlayers.get(player);
+        sp.setRequester(requester != null ? requester : player);
+        sp.startSong(notes, name);
+    }
+
+    /*
+     * A player hears one personal song at a time: their own song replaces "play for all" for them.
+     */
+    public void leaveAllListening(Player player) {
+        if (otherPlayers.get("All-Listening") instanceof AudienceSongPlayer asp) {
+            asp.removePlayer(player);
+            asp.silenceFor(player.getUniqueId());
+        }
+    }
+
+    /*
+     * "Play for all" replaces everyone's personal songs.
+     */
+    public void stopIndividualSongs() {
+        for (IndividualSongPlayer sp : songPlayers.values()) sp.stopSong();
     }
 
     public void removePlayer(Player player) {

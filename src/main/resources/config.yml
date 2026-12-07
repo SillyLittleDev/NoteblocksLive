@@ -22,3 +22,56 @@ default-now-playing: true
 now-playing:
   prefix: <light_purple>♫ </light_purple>
   suffix: <light_purple> ♫</light_purple>
+# Pre-rendered playback. Songs are mixed into short audio segments and sent to clients as a resource pack, so the
+# timing of notes inside a segment no longer depends on the network. Players without the audio fall back to live notes.
+# Clients 1.20.3+ get a small pack per song when it is played. Older clients get one combined "legacy" pack.
+# Requires ffmpeg with libvorbis. Changing the audio settings below requires a restart.
+segment-rendering:
+  enabled: true
+  # Path to ffmpeg. Empty searches PATH and ~/.local/bin.
+  ffmpeg-path: ""
+  # Render threads. 0 uses (CPU cores - 1).
+  threads: 0
+  # Length of each audio segment in seconds. Network delay can only shift segment starts, never notes inside one.
+  segment-seconds: 8
+  # Vorbis quality (-1 to 10). The client only plays Ogg Vorbis, so lossless is not possible; 10 is near-transparent.
+  quality: 10
+  # Output rate of players' sound devices (OpenAL usually mixes at 48000). Notes are resampled straight to this rate
+  # with the client's own resampler, and segments at this rate play back unchanged on matching devices.
+  sample-rate: 48000
+  # Loudness of rendered audio relative to live notes (1.0 = same). Changing it re-renders songs.
+  gain: 1.0
+  # Sound channels the client has for live notes (vanilla: 247). Notes that would not get a channel live are left
+  # out of the render too, so dense songs sound the same either way. 0 disables the limit.
+  max-voices: 247
+  # Each segment is split into this many stems played together. The client decodes sounds to 16-bit, so one file
+  # cannot go above full scale; with stems the client mixes them and limits the sum exactly like live notes.
+  stems: 2
+  # When a song starts, playback waits (showing "Loading Music") until it is rendered and every listener has loaded
+  # its audio, so the whole song plays from the pack. After this many seconds it starts anyway; listeners without the
+  # audio hear live notes.
+  max-wait-seconds: 30
+  # After a client finishes loading a pack it stalls briefly (and decodes the song); playback to it waits this long.
+  settle-seconds: 2
+  # Whether a song also waits for listeners other than the player who started it:
+  #   ask    - wait, and after a few seconds show the starter who is still loading with a [Start now] button
+  #   always - wait for everyone (up to max-wait-seconds)
+  #   never  - only wait for the starter; others hear live notes until their audio arrives
+  wait-for-others: ask
+  pack-server:
+    bind: 0.0.0.0
+    # Serve packs on the Minecraft port itself, at the address each player joined with. Works through router port
+    # forwarding without opening another port.
+    serve-on-game-port: true
+    # Separate HTTP port for packs (only used if serving on the game port is off or unavailable). 0 disables it.
+    port: 25580
+    # URL clients download packs from, e.g. http://example.com:25580. Empty uses the address the player connected to.
+    public-url: ""
+  # Render every song in the background at startup / reload so songs start without waiting for a render.
+  prerender-library: true
+  legacy-pack:
+    # Build a combined pack for clients older than 1.20.3 (they can only hold one server pack). When off, those
+    # clients use the original live note playback.
+    enabled: false
+    # Songs that do not fit stay on live playback for older clients.
+    max-size-mb: 400

@@ -14,6 +14,8 @@ import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
 
 import java.util.ArrayList;
+import java.util.Map;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -77,24 +79,9 @@ public class AudienceSongPlayer extends AbstractSongPlayer {
     }
 
     @Override
-    protected void playPacketNote(PreciseNotes.PacketPreciseNote note) {
-        final Sound sound = note.sound();
-        final float volume = (float) note.volume();
-        final float pitch = note.pitch();
-
-        for (PacketAudienceMember member : audience.values()) {
-            final User user = member.user();
-
-            if (user == null) continue;
-
-            user.sendPacket(new WrapperPlayServerEntitySoundEffect(
-                    sound,
-                    SoundCategory.RECORD,
-                    member.entityId(),
-                    volume * this.volume,
-                    pitch
-            ));
-        }
+    protected void collectTargets(List<Target> out) {
+        for (Map.Entry<UUID, PacketAudienceMember> entry : audience.entrySet())
+            out.add(Target.entity(entry.getKey(), entry.getValue().user(), entry.getValue().entityId()));
     }
 
     public record PacketAudienceMember(User user, int entityId) {}

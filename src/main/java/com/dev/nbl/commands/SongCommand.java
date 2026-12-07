@@ -92,8 +92,11 @@ public class SongCommand {
                                                     return Command.SINGLE_SUCCESS;
                                                 }
 
+                                                musicManager.stopIndividualSongs();
+
                                                 AudienceSongPlayer sp = new AudienceSongPlayer("All-Listening", Bukkit.getOnlinePlayers().toArray(new Player[0]));
 
+                                                sp.setRequester(context.getSource().getSender());
                                                 sp.startSong(song);
 
                                                 name = "All";
@@ -120,7 +123,7 @@ public class SongCommand {
                                                     return Command.SINGLE_SUCCESS;
                                                 }
 
-                                                musicManager.playSong(target, notes, song);
+                                                musicManager.playSong(target, notes, song, context.getSource().getSender());
 
                                                 name = target.getName();
                                             }
@@ -169,6 +172,7 @@ public class SongCommand {
                                                     }
 
                                                     FollowSongPlayer fsPLayer = new FollowSongPlayer(player, name);
+                                                    fsPLayer.setRequester(context.getSource().getSender());
                                                     fsPLayer.startSong(notes, song);
 
                                                     player.sendMessage(
@@ -213,6 +217,7 @@ public class SongCommand {
                                                     }
 
                                                     LocationSongPlayer lsPlayer = new LocationSongPlayer(player.getLocation(), 16, name);
+                                                    lsPlayer.setRequester(context.getSource().getSender());
                                                     lsPlayer.startSong(notes, song);
 
                                                     player.sendMessage(
@@ -267,6 +272,22 @@ public class SongCommand {
                         )
                 )
                 .then(Commands.literal("controls")
+                        .then(Commands.literal("start-now")
+                                .then(Commands.argument("id", StringArgumentType.word())
+                                        .executes(context -> {
+                                            boolean started = AbstractSongPlayer.startNow(
+                                                    StringArgumentType.getString(context, "id"),
+                                                    context.getSource().getSender()
+                                            );
+
+                                            context.getSource().getSender().sendMessage(started
+                                                    ? Component.text("Starting now. Players still loading hear live notes until their audio arrives.", NamedTextColor.GREEN)
+                                                    : Component.text("That song is no longer waiting.", NamedTextColor.GRAY));
+
+                                            return Command.SINGLE_SUCCESS;
+                                        })
+                                )
+                        )
                         .requires(stack -> stack.getSender().hasPermission("songs.control.all") || stack.getSender().hasPermission("songs.control.individual"))
                         .then(Commands.literal("pause")
                                 .then(Commands.argument("song-player", StringArgumentType.string())
@@ -705,13 +726,19 @@ public class SongCommand {
                                     }
 
                                     IndividualSongPlayer songPlayer = musicManager.getSongPlayer(player);
-                                    if (songPlayer == null) {
-                                        player.sendMessage(Component.text("Song Player Not Found!", NamedTextColor.RED));
-                                        return Command.SINGLE_SUCCESS;
+                                    if (songPlayer != null) songPlayer.stopSong();
+
+                                    // Also stop "play for all" if that is what this player is hearing: for everyone if they
+                                    // may control all players, otherwise just for them.
+                                    if (musicManager.getOtherPlayer("All-Listening") instanceof AudienceSongPlayer all) {
+                                        if (player.hasPermission("songs.control.all")) {
+                                            musicManager.stopSongPlayer("All-Listening");
+                                        } else {
+                                            musicManager.leaveAllListening(player);
+                                        }
                                     }
 
-                                    songPlayer.stopSong();
-                                    player.sendMessage(Component.text("Song skipped.", NamedTextColor.GREEN));
+                                    player.sendMessage(Component.text("Song stopped.", NamedTextColor.GREEN));
                                     return Command.SINGLE_SUCCESS;
                                 })
                         )
@@ -1062,6 +1089,15 @@ public class SongCommand {
                 )
                 .then(Commands.literal("system")
                         .requires(stack -> stack.getSender().hasPermission("songs.system"))
+                        .then(Commands.literal("toggle-rendered-playback")
+                                .executes(context -> {
+                                    boolean live = com.dev.nbl.render.RenderManager.get().toggleForceLive();
+                                    context.getSource().getSender().sendMessage(live
+                                            ? Component.text("Songs started from now on play as live notes only (for comparison).", NamedTextColor.YELLOW)
+                                            : Component.text("Songs started from now on use pre-rendered audio again.", NamedTextColor.GREEN));
+                                    return Command.SINGLE_SUCCESS;
+                                })
+                        )
                         .then(Commands.literal("toggle-normalized-audio")
                                 .executes(context -> {
                                     SoundKeyResolver.useNormalized = !SoundKeyResolver.useNormalized;

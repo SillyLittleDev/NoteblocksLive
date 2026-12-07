@@ -64,9 +64,17 @@ public final class SoundKeyResolver {
 
         if (bank == 0) return VANILLA_KEYS.get(instrument);
 
-        if (!useNormalized) return CUSTOM_NAMESPACE + ":" + instrument + "_" + bank;
-        else return CUSTOM_NAMESPACE + ":" + instrument + "_" + bank + "_normalized";
+        String packInstrument = PACK_NAMES.getOrDefault(instrument, instrument);
+
+        if (!useNormalized) return CUSTOM_NAMESPACE + ":" + packInstrument + "_" + bank;
+        else return CUSTOM_NAMESPACE + ":" + packInstrument + "_" + bank + "_normalized";
     }
+
+    // The resource pack names these instruments differently from the vanilla sound events.
+    private static final Map<String, String> PACK_NAMES = Map.of(
+            "bass", "bass_guitar",
+            "basedrum", "bass_drum"
+    );
 
     public static int referenceC(String instrument) {
         if (customInstrumentRegistry.isCustomToken(instrument)) return customInstrumentRegistry.referenceC(instrument);
