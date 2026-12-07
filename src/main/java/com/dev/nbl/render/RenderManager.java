@@ -205,7 +205,8 @@ public final class RenderManager implements Listener {
                 (long) (config.getDouble("segment-rendering.segment-seconds", 8.0) * 1_000_000_000L),
                 config.getDouble("segment-rendering.quality", 3.0),
                 config.getDouble("segment-rendering.gain", 1.0),
-                config.getInt("segment-rendering.max-voices", 247)
+                config.getInt("segment-rendering.max-voices", 247),
+                Math.max(1, Math.min(8, config.getInt("segment-rendering.stems", 2)))
         );
 
         File basePack = new File(plugin.getDataFolder(), "pack-26.2.zip");
@@ -556,7 +557,7 @@ public final class RenderManager implements Listener {
         return songPacks.computeIfAbsent(song.hash(), hash -> CompletableFuture.supplyAsync(() -> {
             try {
                 return PackBuilder.build(packDir.resolve("song-" + hash + ".zip"),
-                        new File(plugin.getDataFolder(), "pack-26.2.zip"), false, List.of(song), loadingLangEntries());
+                        new File(plugin.getDataFolder(), "pack-26.2.zip"), false, List.of(song), loadingLangEntries(), true);
             } catch (IOException e) {
                 throw new CompletionException(e);
             }

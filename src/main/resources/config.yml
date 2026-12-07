@@ -42,6 +42,9 @@ segment-rendering:
   # Sound channels the client has for live notes (vanilla: 247). Notes that would not get a channel live are left
   # out of the render too, so dense songs sound the same either way. 0 disables the limit.
   max-voices: 247
+  # Each segment is split into this many stems played together. The client decodes sounds to 16-bit, so one file
+  # cannot go above full scale; with stems the client mixes them and limits the sum exactly like live notes.
+  stems: 2
   # When a song starts, playback waits (showing "Loading Music") until it is rendered and every listener has loaded
   # its audio, so the whole song plays from the pack. After this many seconds it starts anyway; listeners without the
   # audio hear live notes.

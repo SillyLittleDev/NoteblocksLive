@@ -42,12 +42,17 @@ public final class PackBuilder {
      * Builds a pack with the given rendered songs, taking pack.mcmeta from basePack. With includeBase, all of the
      * base pack's entries are included as well (used for clients that can only hold a single server pack).
      */
-    public static BuiltPack build(Path target, File basePack, boolean includeBase, List<RenderedSong> songs) throws IOException {
-        return build(target, basePack, includeBase, songs, Map.of());
-    }
-
     public static BuiltPack build(Path target, File basePack, boolean includeBase, List<RenderedSong> songs,
                                   Map<String, byte[]> extraEntries) throws IOException {
+        return build(target, basePack, includeBase, songs, extraEntries, false);
+    }
+
+    /*
+     * preload makes the client decode the segments while loading the pack instead of when each one first plays,
+     * so segments (and their stems) start without decode delay. Only worth it for small packs.
+     */
+    public static BuiltPack build(Path target, File basePack, boolean includeBase, List<RenderedSong> songs,
+                                  Map<String, byte[]> extraEntries, boolean preload) throws IOException {
         Files.createDirectories(target.getParent());
         Path tmp = Files.createTempFile(target.getParent(), "pack", ".tmp");
 
@@ -95,19 +100,22 @@ public final class PackBuilder {
 
             for (RenderedSong song : songs) {
                 for (int i = 0; i < song.segmentCount(); i++) {
-                    JsonObject sound = new JsonObject();
-                    sound.addProperty("name", RenderedSong.NAMESPACE + ":" + song.filePath(i));
+                    for (int stem = 0; stem < song.stems(); stem++) {
+                        JsonObject sound = new JsonObject();
+                        sound.addProperty("name", RenderedSong.NAMESPACE + ":" + song.filePath(i, stem));
+                        if (preload) sound.addProperty("preload", true);
 
-                    JsonArray sounds = new JsonArray();
-                    sounds.add(sound);
+                        JsonArray sounds = new JsonArray();
+                        sounds.add(sound);
 
-                    JsonObject event = new JsonObject();
-                    event.add("sounds", sounds);
-                    soundsJson.add(song.eventName(i), event);
+                        JsonObject event = new JsonObject();
+                        event.add("sounds", sounds);
+                        soundsJson.add(song.eventName(i, stem), event);
 
-                    zip.putNextEntry(entry("assets/" + RenderedSong.NAMESPACE + "/sounds/" + song.filePath(i) + ".ogg"));
-                    Files.copy(song.files().get(i), zip);
-                    zip.closeEntry();
+                        zip.putNextEntry(entry("assets/" + RenderedSong.NAMESPACE + "/sounds/" + song.filePath(i, stem) + ".ogg"));
+                        Files.copy(song.file(i, stem), zip);
+                        zip.closeEntry();
+                    }
                 }
             }
 

@@ -24,7 +24,7 @@ import java.util.concurrent.ExecutorService;
  */
 public final class SongRenderer {
     // Bump when the mixing output changes so stale caches are not reused.
-    private static final int RENDER_VERSION = 3;
+    private static final int RENDER_VERSION = 4;
 
     // Output limiter modelled on OpenAL Soft's device limiter (what the client applies to live notes):
     // look-ahead peak limiting at the threshold, gain released exponentially over ~200 ms.
@@ -37,7 +37,7 @@ public final class SongRenderer {
     private static final double VOICE_RELEASE_DELAY_S = 0.05;
     private static final double MAX_TAIL_SECONDS = 6.0;
 
-    public record Settings(int sampleRate, long segmentLengthNs, double quality, double gain, int maxVoices) {}
+    public record Settings(int sampleRate, long segmentLengthNs, double quality, double gain, int maxVoices, int stems) {}
 
     public record Plan(int groupCount, long[] groupTimesNs, int[] groupFirstNote, int[] segmentStartGroups) {}
 
@@ -118,10 +118,11 @@ public final class SongRenderer {
     public String hash(List<PreciseNotes.PacketPreciseNote> notes) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-1");
-            ByteBuffer header = ByteBuffer.allocate(48);
+            ByteBuffer header = ByteBuffer.allocate(56);
             header.putInt(RENDER_VERSION).putInt(settings.sampleRate()).putLong(settings.segmentLengthNs()).putDouble(settings.quality());
             if (settings.gain() != 1.0) header.putDouble(settings.gain());
             header.putInt(settings.maxVoices());
+            header.putInt(settings.stems());
             digest.update(header.array(), 0, header.position());
 
             ByteBuffer buffer = ByteBuffer.allocate(20);
@@ -157,43 +158,39 @@ public final class SongRenderer {
 
         Files.createDirectories(songDir);
 
-        List<Path> files = new ArrayList<>(segments);
-        for (int i = 0; i < segments; i++) files.add(songDir.resolve(i + ".ogg"));
+        int stems = Math.max(1, settings.stems());
+        List<Path> files = new ArrayList<>(segments * stems);
+        for (int i = 0; i < segments; i++)
+            for (int st = 0; st < stems; st++) files.add(songDir.resolve(i + "_" + st + ".ogg"));
 
         Path marker = songDir.resolve("complete");
 
         if (Files.isRegularFile(marker) && files.stream().allMatch(Files::isRegularFile))
-            return new RenderedSong(hash, plan.groupCount(), plan.segmentStartGroups(), files);
+            return new RenderedSong(hash, plan.groupCount(), plan.segmentStartGroups(), stems, files);
 
         long seed = Long.parseUnsignedLong(hash, 16);
-        boolean[] audible = simulateVoices(notes, plan, seed);
-        if (audible == null) return null;
+        int[] stemOf = simulateVoices(notes, plan, seed, stems);
+        if (stemOf == null) return null;
 
-        List<CompletableFuture<float[]>> mixes = new ArrayList<>(segments);
+        List<CompletableFuture<float[]>> mixes = new ArrayList<>(files.size());
         for (int i = 0; i < segments; i++) {
-            int segment = i;
-            mixes.add(CompletableFuture.supplyAsync(() -> mixSegment(notes, plan, segment, seed, audible), pool));
-        }
-
-        List<float[]> buffers = new ArrayList<>(segments);
-
-        try {
-            for (CompletableFuture<float[]> mix : mixes) {
-                float[] buffer = mix.join();
-                if (buffer == null) return null;
-                buffers.add(buffer);
+            for (int st = 0; st < stems; st++) {
+                int segment = i;
+                int stem = st;
+                mixes.add(CompletableFuture.supplyAsync(() -> mixSegment(notes, plan, segment, seed, stemOf, stem), pool));
             }
-        } catch (CompletionException e) {
-            throw unwrap(e);
         }
 
-        List<CompletableFuture<Void>> encodes = new ArrayList<>(segments);
-        for (int i = 0; i < segments; i++) {
-            float[] buffer = buffers.get(i);
+        List<CompletableFuture<Void>> encodes = new ArrayList<>(files.size());
+
+        for (int i = 0; i < files.size(); i++) {
             Path file = files.get(i);
 
-            encodes.add(CompletableFuture.runAsync(() -> {
+            encodes.add(mixes.get(i).thenAcceptAsync(buffer -> {
+                if (buffer == null) throw new CompletionException(new IOException("Unresolvable sound while mixing"));
+
                 try {
+                    // Only guards against clipping inside one stem; the client limits the summed stems itself.
                     limit(buffer);
 
                     byte[] ogg = ffmpeg.encodeVorbisMono(buffer, settings.sampleRate(), settings.quality());
@@ -212,9 +209,9 @@ public final class SongRenderer {
             throw unwrap(e);
         }
 
-        Files.writeString(marker, Integer.toString(segments));
+        Files.writeString(marker, segments + "x" + stems);
 
-        return new RenderedSong(hash, plan.groupCount(), plan.segmentStartGroups(), files);
+        return new RenderedSong(hash, plan.groupCount(), plan.segmentStartGroups(), stems, files);
     }
 
     /*
@@ -222,27 +219,37 @@ public final class SongRenderer {
      * it starts, and keeps the channel until its sample ends. Notes the client would drop are left out of the mix,
      * otherwise dense songs render far denser (and louder, with a long wash of tails) than they sound live.
      */
-    private boolean[] simulateVoices(List<PreciseNotes.PacketPreciseNote> notes, Plan plan, long seed) throws IOException {
-        boolean[] audible = new boolean[notes.size()];
+    private int[] simulateVoices(List<PreciseNotes.PacketPreciseNote> notes, Plan plan, long seed, int stems) throws IOException {
+        // stemOf[n] = stem the note is mixed into, or -1 if the client would not play it.
+        int[] stemOf = new int[notes.size()];
+        java.util.Arrays.fill(stemOf, -1);
+
         int maxVoices = settings.maxVoices();
         int rate = settings.sampleRate();
         long releaseDelay = Math.round(VOICE_RELEASE_DELAY_S * rate);
         java.util.PriorityQueue<Long> voices = new java.util.PriorityQueue<>();
         int dropped = 0;
         int peak = 0;
+        int nextStem = 0;
+
+        List<int[]> groupNotes = new ArrayList<>(); // {note index, gain bits}
 
         for (int g = 0; g < plan.groupCount(); g++) {
             long start = Math.round(plan.groupTimesNs()[g] / 1e9 * rate);
 
             while (!voices.isEmpty() && voices.peek() <= start) voices.poll();
 
+            groupNotes.clear();
+
             for (int n = plan.groupFirstNote()[g]; n < plan.groupFirstNote()[g + 1]; n++) {
                 PreciseNotes.PacketPreciseNote note = notes.get(n);
                 SoundLibrary.Sample sample = library.resolve(note.sound().getSoundId().toString(), new Random(seed * 31 + n));
                 if (sample == null) return null;
 
+                float gain = clamp((float) note.volume() * sample.volume(), 0f, 1f);
+
                 // The client skips silent sounds without taking a channel.
-                if (clamp((float) note.volume() * sample.volume(), 0f, 1f) <= 0f) continue;
+                if (gain <= 0f) continue;
 
                 if (maxVoices > 0 && voices.size() >= maxVoices) {
                     dropped++;
@@ -251,8 +258,15 @@ public final class SongRenderer {
 
                 float pitch = clamp(note.pitch() * sample.pitch(), 0.5f, 2.0f);
                 voices.add(start + (long) Math.floor((sample.pcm().length - 1) / (double) pitch) + releaseDelay);
-                audible[n] = true;
+                groupNotes.add(new int[]{n, Float.floatToIntBits(gain)});
                 peak = Math.max(peak, voices.size());
+            }
+
+            // Spread each chord over the stems, loudest notes first, so no single stem carries a whole loud chord.
+            groupNotes.sort((a, b) -> Float.compare(Float.intBitsToFloat(b[1]), Float.intBitsToFloat(a[1])));
+            for (int[] entry : groupNotes) {
+                stemOf[entry[0]] = nextStem;
+                nextStem = (nextStem + 1) % stems;
             }
         }
 
@@ -260,7 +274,7 @@ public final class SongRenderer {
             logger.fine("Voice limit: " + dropped + " of " + notes.size() + " notes would not sound live (peak " + peak + " voices).");
 
         lastVoiceStats = new int[]{dropped, notes.size(), peak};
-        return audible;
+        return stemOf;
     }
 
     private volatile int[] lastVoiceStats;
@@ -269,7 +283,7 @@ public final class SongRenderer {
         return lastVoiceStats;
     }
 
-    private float[] mixSegment(List<PreciseNotes.PacketPreciseNote> notes, Plan plan, int segment, long seed, boolean[] audible) {
+    private float[] mixSegment(List<PreciseNotes.PacketPreciseNote> notes, Plan plan, int segment, long seed, int[] stemOf, int stem) {
         int[] starts = plan.segmentStartGroups();
         int firstGroup = starts[segment];
         int endGroup = segment + 1 < starts.length ? starts[segment + 1] : plan.groupCount();
@@ -290,7 +304,7 @@ public final class SongRenderer {
                 int offset = (int) Math.round((plan.groupTimesNs()[g] - segmentStartNs) / 1e9 * rate);
 
                 for (int n = plan.groupFirstNote()[g]; n < plan.groupFirstNote()[g + 1]; n++) {
-                    if (!audible[n]) continue;
+                    if (stemOf[n] != stem) continue;
 
                     PreciseNotes.PacketPreciseNote note = notes.get(n);
                     Random random = new Random(seed * 31 + n);

@@ -98,8 +98,8 @@ public abstract class AbstractSongPlayer {
 
     private static final class ListenerState {
         int segment = -1;
-        String currentKey;
-        String previousKey;
+        List<String> currentKeys = List.of();
+        List<String> previousKeys = List.of();
     }
 
     /*
@@ -149,8 +149,8 @@ public abstract class AbstractSongPlayer {
             boolean match = entry.getKey().equals(player)
                     || (entry.getKey() instanceof List<?> list && !list.isEmpty() && player.equals(list.getFirst()));
             if (match) {
-                if (entry.getValue().currentKey != null) keys.add(entry.getValue().currentKey);
-                if (entry.getValue().previousKey != null) keys.add(entry.getValue().previousKey);
+                keys.addAll(entry.getValue().currentKeys);
+                keys.addAll(entry.getValue().previousKeys);
             }
             return match;
         });
@@ -355,11 +355,13 @@ public abstract class AbstractSongPlayer {
 
                 if (segmentStart) {
                     if (!late && !backedUp && renderManager.isReady(target.player(), rendered)) {
-                        user.writePacket(soundPacket(target, rendered.sound(segment), volume, 1f));
+                        // All stems of the segment go out in the same flush so the client starts them together.
+                        for (int stem = 0; stem < rendered.stems(); stem++)
+                            user.writePacket(soundPacket(target, rendered.sound(segment, stem), volume, 1f));
                         wrote = true;
                         state.segment = segment;
-                        state.previousKey = state.currentKey;
-                        state.currentKey = rendered.soundKey(segment);
+                        state.previousKeys = state.currentKeys;
+                        state.currentKeys = rendered.soundKeys(segment);
                     } else {
                         state.segment = -1;
                         renderManager.requestDelivery(target.player(), rendered);
@@ -586,13 +588,13 @@ public abstract class AbstractSongPlayer {
 
             if (player != null) {
                 Set<String> keys = toStop.computeIfAbsent(player, _ -> new HashSet<>());
-                if (state.currentKey != null) keys.add(state.currentKey);
-                if (state.previousKey != null) keys.add(state.previousKey);
+                keys.addAll(state.currentKeys);
+                keys.addAll(state.previousKeys);
             }
 
             state.segment = -1;
-            state.currentKey = null;
-            state.previousKey = null;
+            state.currentKeys = List.of();
+            state.previousKeys = List.of();
         }
 
         Plugin plugin = NoteblocksLive.getInstance();
