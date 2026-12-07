@@ -22,3 +22,28 @@ default-now-playing: true
 now-playing:
   prefix: <light_purple>♫ </light_purple>
   suffix: <light_purple> ♫</light_purple>
+# Pre-rendered playback. Songs are mixed into short audio segments and sent to clients as a resource pack, so the
+# timing of notes inside a segment no longer depends on the network. Players without the audio fall back to live notes.
+# Clients 1.20.3+ get a small pack per song when it is played. Older clients get one combined "legacy" pack.
+# Requires ffmpeg with libvorbis. Changing the audio settings below requires a restart.
+segment-rendering:
+  enabled: true
+  # Path to ffmpeg. Empty searches PATH and ~/.local/bin.
+  ffmpeg-path: ""
+  # Render threads. 0 uses (CPU cores - 1).
+  threads: 0
+  # Length of each audio segment in seconds. Network delay can only shift segment starts, never notes inside one.
+  segment-seconds: 8
+  # Vorbis quality (-1 to 10).
+  quality: 3
+  sample-rate: 48000
+  pack-server:
+    bind: 0.0.0.0
+    port: 25580
+    # URL clients download packs from, e.g. http://example.com:25580. Empty uses the address the player connected to.
+    public-url: ""
+  legacy-pack:
+    # Build the combined pack for clients older than 1.20.3. It replaces the default pack for those clients.
+    enabled: true
+    # Songs that do not fit stay on live playback for older clients.
+    max-size-mb: 200

@@ -1,6 +1,7 @@
 package com.dev.nbl;
 
 import com.dev.nbl.listeners.RenameListener;
+import com.dev.nbl.render.RenderManager;
 import com.dev.nbl.song.songPlayers.*;
 import com.github.retrooper.packetevents.PacketEvents;
 import com.dev.nbl.commands.SongCommand;
@@ -43,6 +44,7 @@ public final class NoteblocksLive extends JavaPlugin {
     public boolean normalizeSongVolume = true;
 
     private ResourcePackListener resourcePackListener;
+    private RenderManager renderManager;
 
     @Override
     public void onLoad() {
@@ -72,7 +74,8 @@ public final class NoteblocksLive extends JavaPlugin {
 
         PlayerLeaveJoinListener playerLeaveJoinListener = new PlayerLeaveJoinListener(this);
         RenameListener renameListener = new RenameListener(songManager);
-        resourcePackListener = new ResourcePackListener(this);
+        renderManager = new RenderManager(this);
+        resourcePackListener = new ResourcePackListener(this, renderManager);
 
         PluginManager pm = Bukkit.getPluginManager();
 
@@ -80,6 +83,7 @@ public final class NoteblocksLive extends JavaPlugin {
         pm.registerEvents(new EveryPlayerListener(this), this);
         pm.registerEvents(resourcePackListener, this);
         pm.registerEvents(renameListener, this);
+        pm.registerEvents(renderManager, this);
 
         getLifecycleManager().registerEventHandler(LifecycleEvents.COMMANDS, event -> {
             Commands commands = event.registrar();
@@ -89,11 +93,13 @@ public final class NoteblocksLive extends JavaPlugin {
 
         saveResource("pack-26.2.zip", false);
 
+        renderManager.start();
         reload();
     }
 
     @Override
     public void onDisable() {
+        if (renderManager != null) renderManager.stop();
         PacketEvents.getAPI().terminate();
     }
 
@@ -117,6 +123,7 @@ public final class NoteblocksLive extends JavaPlugin {
         AbstractSongPlayer.nowPlayingSuffix = MiniMessage.miniMessage().deserialize(getConfig().getString("now-playing.suffix", "<light_purple> ♫</light_purple>"));
 
         resourcePackListener.reloadPackRequest();
+        renderManager.onSongsReloaded();
     }
 
     public HashMap<Player, IndividualSongPlayer> getSongPlayers() {

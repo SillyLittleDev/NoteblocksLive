@@ -2,7 +2,17 @@ package com.dev.nbl.song.songPlayers;
 
 import com.google.common.collect.Queues;
 import com.dev.nbl.NoteblocksLive;
+import com.dev.nbl.render.RenderManager;
+import com.dev.nbl.render.RenderedSong;
 import com.dev.nbl.util.PreciseNotes;
+import com.github.retrooper.packetevents.protocol.player.User;
+import com.github.retrooper.packetevents.protocol.sound.Sound;
+import com.github.retrooper.packetevents.protocol.sound.SoundCategory;
+import com.github.retrooper.packetevents.util.Vector3d;
+import com.github.retrooper.packetevents.wrapper.PacketWrapper;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntitySoundEffect;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSoundEffect;
+import io.netty.channel.Channel;
 import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
@@ -11,6 +21,7 @@ import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
 
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 
@@ -32,6 +43,8 @@ public abstract class AbstractSongPlayer {
     private static final long PRE_QUEUE_NOTE_TIME = TimeUnit.MILLISECONDS.toNanos(100);
     private static final long MIN_REFILL_DELAY_NS = TimeUnit.MILLISECONDS.toNanos(10);
     private static final int MAX_NOTE_QUEUE = 2048; // Per PRE_QUEUE_NOTE_TIME
+    // Notes dispatched later than this are dropped instead of being played in a burst.
+    private static final long LATE_DROP_NS = TimeUnit.MILLISECONDS.toNanos(150);
 
     private ArrayList<TimedNoteGroup> noteGroups;
     private int nextGroupToQueue;
@@ -41,6 +54,33 @@ public abstract class AbstractSongPlayer {
 
     private final Queue<ScheduledTask> queuedNoteTasks = new ConcurrentLinkedQueue<>();
     private final Queue<String> queue = Queues.newConcurrentLinkedQueue();
+
+    // Segment playback state. renderedSong is only set when its grouping matches noteGroups (speed 1, no rebuild).
+    private RenderedSong renderedSong;
+    private long songSession;
+    private boolean naturalEnd;
+    private final Map<Object, ListenerState> listenerStates = new ConcurrentHashMap<>();
+    private final ArrayList<Target> targetBuffer = new ArrayList<>();
+
+    /*
+     * A single receiver of the song: a player plus where the sound is emitted from (an entity or a position).
+     * key identifies the receiver/emitter pair for segment tracking.
+     */
+    protected record Target(Object key, UUID player, User user, int entityId, Vector3d position) {
+        public static Target entity(UUID player, User user, int entityId) {
+            return new Target(player, player, user, entityId, null);
+        }
+
+        public static Target positioned(Object key, UUID player, User user, Vector3d position) {
+            return new Target(key, player, user, -1, position);
+        }
+    }
+
+    private static final class ListenerState {
+        int segment = -1;
+        String currentKey;
+        String previousKey;
+    }
 
     /*
      * Used to force a song player to stop playing.
@@ -52,7 +92,10 @@ public abstract class AbstractSongPlayer {
     public abstract void removePlayer(UUID player);
     protected abstract void sendAudienceMessage(Component message);
 
-    protected abstract void playPacketNote(PreciseNotes.PacketPreciseNote note);
+    /*
+     * Adds everyone who should currently hear the song.
+     */
+    protected abstract void collectTargets(List<Target> out);
 
     public void startSong(String name) {
         startSong(NoteblocksLive.getSongManager().getMusicSheet(name), name);
@@ -64,12 +107,14 @@ public abstract class AbstractSongPlayer {
         paused = true;
         playbackGeneration++;
         cancelPlaybackTasks();
+        stopSegmentSounds();
     }
 
     public synchronized void resumeSong() {
         if (!paused) return;
 
         paused = false;
+        for (ListenerState state : listenerStates.values()) state.segment = -1;
 
         if (nextGroupToQueue == noteGroups.size()) {
             finishPlayback(playbackGeneration);
@@ -88,7 +133,14 @@ public abstract class AbstractSongPlayer {
 
     protected synchronized void stopPlaybackOnly() {
         playbackGeneration++;
+        songSession++;
         cancelScheduledTasks();
+
+        // When a song ends by itself the last segment is left to ring out, like live notes.
+        if (!naturalEnd) stopSegmentSounds();
+        listenerStates.clear();
+        renderedSong = null;
+
         clearPlaybackState();
     }
 
@@ -102,6 +154,9 @@ public abstract class AbstractSongPlayer {
         songStartNs = System.nanoTime();
         playbackSpeed = speed;
         paused = false;
+        renderedSong = null;
+        listenerStates.clear();
+        long session = ++songSession;
 
         if (noteGroups.isEmpty()) {
             clearPlaybackState();
@@ -109,6 +164,7 @@ public abstract class AbstractSongPlayer {
             return;
         }
 
+        requestRender(notes, session);
         queueLookahead(playbackGeneration);
 
         if (nowPlayingMessage) {
@@ -173,7 +229,7 @@ public abstract class AbstractSongPlayer {
         if (delayNs == 0L) {
             Bukkit.getAsyncScheduler().runNow(
                     plugin,
-                    _ -> playQueuedGroup(generation, group)
+                    _ -> playQueuedGroup(generation, group, targetNs)
             );
             return;
         }
@@ -182,7 +238,7 @@ public abstract class AbstractSongPlayer {
                 plugin,
                 scheduledTask -> {
                     queuedNoteTasks.remove(scheduledTask);
-                    playQueuedGroup(generation, group);
+                    playQueuedGroup(generation, group, targetNs);
                 },
                 delayNs,
                 TimeUnit.NANOSECONDS
@@ -191,13 +247,128 @@ public abstract class AbstractSongPlayer {
         queuedNoteTasks.add(task);
     }
 
-    private synchronized void playQueuedGroup(long generation, TimedNoteGroup group) {
+    private synchronized void playQueuedGroup(long generation, TimedNoteGroup group, long targetNs) {
         if (generation != playbackGeneration || noteGroups == null || paused) return;
         boolean finalGroup = group.index() == noteGroups.size() - 1;
 
-        for (PreciseNotes.PacketPreciseNote note : group.notes()) playPacketNote(note);
+        dispatchGroup(group, System.nanoTime() - targetNs > LATE_DROP_NS);
 
         if (finalGroup) finishPlayback(generation);
+    }
+
+    private void dispatchGroup(TimedNoteGroup group, boolean late) {
+        targetBuffer.clear();
+        collectTargets(targetBuffer);
+
+        RenderedSong rendered = renderedSong;
+        RenderManager renderManager = RenderManager.get();
+        int segment = rendered == null ? -1 : rendered.segmentOfGroup(group.index());
+        boolean segmentStart = rendered != null && rendered.isSegmentStart(group.index());
+
+        for (Target target : targetBuffer) {
+            User user = target.user();
+            if (user == null) continue;
+
+            // Do not pile packets onto a connection that is already backed up; they would only arrive as a burst.
+            boolean backedUp = user.getChannel() instanceof Channel channel && !channel.isWritable();
+            boolean wrote = false;
+
+            ListenerState state = null;
+
+            if (rendered != null) {
+                state = listenerStates.computeIfAbsent(target.key(), _ -> new ListenerState());
+
+                if (segmentStart) {
+                    if (!late && !backedUp && renderManager.isReady(target.player(), rendered)) {
+                        user.writePacket(soundPacket(target, rendered.sound(segment), volume, 1f));
+                        wrote = true;
+                        state.segment = segment;
+                        state.previousKey = state.currentKey;
+                        state.currentKey = rendered.soundKey(segment);
+                    } else {
+                        state.segment = -1;
+                        renderManager.requestDelivery(target.player(), rendered);
+                    }
+                }
+            }
+
+            boolean coveredBySegment = state != null && state.segment == segment && segment >= 0;
+
+            if (!coveredBySegment && !late && !backedUp) {
+                for (PreciseNotes.PacketPreciseNote note : group.notes()) {
+                    user.writePacket(soundPacket(target, note.sound(), (float) note.volume() * volume, note.pitch()));
+                    wrote = true;
+                }
+            }
+
+            if (wrote) user.flushPackets();
+        }
+    }
+
+    private static PacketWrapper<?> soundPacket(Target target, Sound sound, float volume, float pitch) {
+        if (target.position() != null)
+            return new WrapperPlayServerSoundEffect(sound, SoundCategory.RECORD, target.position(), volume, pitch);
+
+        return new WrapperPlayServerEntitySoundEffect(sound, SoundCategory.RECORD, target.entityId(), volume, pitch);
+    }
+
+    private void requestRender(ArrayList<PreciseNotes.PacketPreciseNote> notes, long session) {
+        RenderManager renderManager = RenderManager.get();
+        if (renderManager == null || !renderManager.isEnabled() || speed != 1f) return;
+
+        int groupCount = noteGroups.size();
+
+        renderManager.prepare(notes).thenAccept(rendered -> {
+            if (rendered == null) return;
+
+            synchronized (this) {
+                if (session != songSession || noteGroups == null || speed != 1f || playbackSpeed != 1f) return;
+                if (rendered.groupCount() != groupCount || noteGroups.size() != groupCount) return;
+
+                renderedSong = rendered;
+
+                targetBuffer.clear();
+                collectTargets(targetBuffer);
+                for (Target target : targetBuffer) renderManager.requestDelivery(target.player(), rendered);
+            }
+        });
+    }
+
+    private void stopSegmentSounds() {
+        if (listenerStates.isEmpty()) return;
+
+        Map<UUID, Set<String>> toStop = new HashMap<>();
+
+        targetBuffer.clear();
+        collectTargets(targetBuffer);
+        Map<Object, UUID> owners = new HashMap<>();
+        for (Target target : targetBuffer) owners.put(target.key(), target.player());
+
+        for (Map.Entry<Object, ListenerState> entry : listenerStates.entrySet()) {
+            ListenerState state = entry.getValue();
+            UUID player = owners.getOrDefault(entry.getKey(), entry.getKey() instanceof UUID uuid ? uuid : null);
+
+            if (player != null) {
+                Set<String> keys = toStop.computeIfAbsent(player, _ -> new HashSet<>());
+                if (state.currentKey != null) keys.add(state.currentKey);
+                if (state.previousKey != null) keys.add(state.previousKey);
+            }
+
+            state.segment = -1;
+            state.currentKey = null;
+            state.previousKey = null;
+        }
+
+        Plugin plugin = NoteblocksLive.getInstance();
+
+        toStop.forEach((uuid, keys) -> {
+            Player player = Bukkit.getPlayer(uuid);
+            if (player == null || keys.isEmpty()) return;
+
+            player.getScheduler().run(plugin, _ -> {
+                for (String key : keys) player.stopSound(key, org.bukkit.SoundCategory.RECORDS);
+            }, null);
+        });
     }
 
     private void finishPlayback(long generation) {
@@ -210,9 +381,16 @@ public abstract class AbstractSongPlayer {
 
             cancelScheduledTasks();
             clearPlaybackState();
+            naturalEnd = true;
         }
 
-        endSong();
+        try {
+            endSong();
+        } finally {
+            synchronized (this) {
+                naturalEnd = false;
+            }
+        }
     }
 
     private void cancelScheduledTasks() {
@@ -301,6 +479,11 @@ public abstract class AbstractSongPlayer {
 
         playbackGeneration++;
         cancelPlaybackTasks();
+
+        if (renderedSong != null) {
+            stopSegmentSounds();
+            renderedSong = null;
+        }
 
         noteGroups = remaining;
         nextGroupToQueue = 0;

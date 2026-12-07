@@ -16,7 +16,9 @@ import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
 
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
+import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -113,11 +115,15 @@ public class MultiLocationSongPlayer extends AbstractSongPlayer {
                         plugin,
                         location,
                         _ -> {
-                            listeners.computeIfAbsent(location, _ -> new ConcurrentHashMap<>()).clear();
-                            players.computeIfAbsent(location, _ -> ConcurrentHashMap.newKeySet()).clear();
+                            Set<UUID> nearby = new HashSet<>();
 
-                            for (Player player : location.getWorld().getNearbyPlayers(location, radius))
+                            for (Player player : location.getWorld().getNearbyPlayers(location, radius)) {
+                                nearby.add(player.getUniqueId());
                                 addPlayer(location, player);
+                            }
+
+                            listeners.computeIfAbsent(location, _ -> new ConcurrentHashMap<>()).keySet().retainAll(nearby);
+                            players.computeIfAbsent(location, _ -> ConcurrentHashMap.newKeySet()).removeIf(p -> !nearby.contains(p.getUniqueId()));
                         },
                         1L,
                         5L
@@ -175,23 +181,13 @@ public class MultiLocationSongPlayer extends AbstractSongPlayer {
     }
 
     @Override
-    protected void playPacketNote(PreciseNotes.PacketPreciseNote note) {
-        if (listeners.isEmpty()) return;
-
+    protected void collectTargets(List<Target> out) {
         for (Map.Entry<Location, ConcurrentMap<UUID, User>> entry : listeners.entrySet()) {
             Vector3d position = locations.get(entry.getKey());
-            if (entry.getValue().isEmpty()) continue;
+            if (position == null) continue;
 
-            var packet = new WrapperPlayServerSoundEffect(
-                    note.sound(),
-                    SoundCategory.RECORD,
-                    position,
-                    (float) note.volume() * this.volume,
-                    note.pitch()
-            );
-
-            for (User user : entry.getValue().values())
-                if (user != null) user.sendPacket(packet);
+            for (Map.Entry<UUID, User> listener : entry.getValue().entrySet())
+                out.add(Target.positioned(List.of(listener.getKey(), position), listener.getKey(), listener.getValue(), position));
         }
     }
 }

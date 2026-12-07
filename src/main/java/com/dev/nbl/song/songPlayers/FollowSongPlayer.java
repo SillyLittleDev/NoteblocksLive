@@ -15,6 +15,9 @@ import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
 
 import java.util.ArrayList;
+import java.util.Map;
+import java.util.List;
+import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -102,12 +105,20 @@ public class FollowSongPlayer extends AbstractSongPlayer {
     }
 
     private void updateListeners() {
-        listeners.clear();
-        players.clear();
+        Set<UUID> current = new HashSet<>();
 
-        for (Player player : toFollow.getTrackedBy()) addPlayer(player);
+        for (Player player : toFollow.getTrackedBy()) {
+            current.add(player.getUniqueId());
+            addPlayer(player);
+        }
 
-        if (toFollow instanceof Player followedPlayer) addPlayer(followedPlayer);
+        if (toFollow instanceof Player followedPlayer) {
+            current.add(followedPlayer.getUniqueId());
+            addPlayer(followedPlayer);
+        }
+
+        listeners.keySet().retainAll(current);
+        players.removeIf(p -> !current.contains(p.getUniqueId()));
     }
 
     @Override
@@ -116,17 +127,8 @@ public class FollowSongPlayer extends AbstractSongPlayer {
     }
 
     @Override
-    protected void playPacketNote(PreciseNotes.PacketPreciseNote note) {
-        var packet = new WrapperPlayServerEntitySoundEffect(
-                note.sound(),
-                SoundCategory.RECORD,
-                sourceEntityId,
-                (float) note.volume() * this.volume,
-                note.pitch()
-        );
-
-        for (User player : listeners.values()) {
-            if (player != null) player.sendPacket(packet);
-        }
+    protected void collectTargets(List<Target> out) {
+        for (Map.Entry<UUID, User> entry : listeners.entrySet())
+            out.add(Target.entity(entry.getKey(), entry.getValue(), sourceEntityId));
     }
 }

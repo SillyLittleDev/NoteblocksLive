@@ -1,6 +1,7 @@
 package com.dev.nbl.listeners;
 
 import com.dev.nbl.NoteblocksLive;
+import com.dev.nbl.render.RenderManager;
 import net.kyori.adventure.audience.Audience;
 import net.kyori.adventure.resource.ResourcePackInfo;
 import net.kyori.adventure.resource.ResourcePackRequest;
@@ -16,15 +17,20 @@ import java.util.UUID;
 public class ResourcePackListener implements Listener {
     private static final UUID uuid = UUID.randomUUID();
     private final NoteblocksLive plugin;
+    private final RenderManager renderManager;
     ResourcePackRequest pack;
 
-    public ResourcePackListener(NoteblocksLive plugin) {
+    public ResourcePackListener(NoteblocksLive plugin, RenderManager renderManager) {
         this.plugin = plugin;
+        this.renderManager = renderManager;
     }
 
     @EventHandler
     public void onPlayerJoin(PlayerJoinEvent event) {
-        if (!plugin.enableDefaultResourcePack) return;
+        // Older clients can only hold one server pack; they get the legacy pack (base + rendered songs) instead.
+        boolean sentLegacyPack = renderManager.handleJoin(event.getPlayer(), plugin.enableDefaultResourcePack);
+
+        if (!plugin.enableDefaultResourcePack || sentLegacyPack) return;
 
         Audience.audience(event.getPlayer()).sendResourcePacks(pack);
     }

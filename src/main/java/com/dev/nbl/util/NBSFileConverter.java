@@ -60,6 +60,9 @@ public final class NBSFileConverter {
             sounds.add(new SoundCandidate(sound, registeredName, soundId, basename(registeredName), basename(soundId)));
         }
 
+        // The registry is a hash set with identity ordering; sort so ties resolve the same way on every start.
+        sounds.sort(Comparator.comparing(SoundCandidate::registeredName).thenComparing(SoundCandidate::soundId));
+
         return availableSounds = List.copyOf(sounds);
     }
 

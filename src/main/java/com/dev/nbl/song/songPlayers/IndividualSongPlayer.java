@@ -12,6 +12,7 @@ import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
 
 import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 
 public class IndividualSongPlayer extends AbstractSongPlayer {
@@ -65,15 +66,7 @@ public class IndividualSongPlayer extends AbstractSongPlayer {
     }
 
     @Override
-    protected void playPacketNote(PreciseNotes.PacketPreciseNote note) {
-        var packet = new WrapperPlayServerEntitySoundEffect(
-                note.sound(),
-                SoundCategory.RECORD,
-                playerID,
-                (float) note.volume() * this.volume,
-                note.pitch()
-        );
-
-        packetUser.sendPacket(packet);
+    protected void collectTargets(List<Target> out) {
+        out.add(Target.entity(player.getUniqueId(), packetUser, playerID));
     }
 }

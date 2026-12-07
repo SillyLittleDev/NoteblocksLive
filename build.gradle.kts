@@ -15,6 +15,7 @@ repositories {
 dependencies {
     compileOnly("io.papermc.paper:paper-api:26.3.build.+")
     implementation("com.github.retrooper:packetevents-spigot:2.14.0")
+    compileOnly("io.netty:netty-transport:4.1.118.Final")
     implementation("com.google.code.gson:gson:2.11.0")
 }
 
